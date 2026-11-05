@@ -73,6 +73,12 @@ mod macros {
                 /// Commits any state changes made with the `set_*` methods.
                 fn commit(&mut self) -> Result<(), Self::Error>;
 
+                /// Rejects bulk save/restore when the backend cannot preserve
+                /// state outside the elements described by this interface.
+                fn check_save_restore(&self) -> Result<(), Self::Error> {
+                    Ok(())
+                }
+
                 $(
                 /// Gets the specified state.
                 fn $get(&mut self) -> Result<$ty, Self::Error>;
@@ -83,6 +89,7 @@ mod macros {
                 /// Save all state that can be restored by a call to restore.
                 #[allow(unused_mut)]
                 fn save_all(&mut self) -> Result<$save_state, $crate::state::StateError<Self::Error>> {
+                    self.check_save_restore().map_err(|err| $crate::state::StateError { phase: "validate save", err })?;
                     let mut save_state = $save_state::default();
                     $(
                         if <$ty as $crate::state::StateElement<$caps, $vp>>::is_present(self.caps()) {
@@ -96,6 +103,7 @@ mod macros {
                 /// Restore state elements saved in save state.
                 #[allow(unused_variables)]
                 fn restore_all(&mut self, state: &$save_state) -> Result<(), $crate::state::StateError<Self::Error>> {
+                    self.check_save_restore().map_err(|err| $crate::state::StateError { phase: "validate restore", err })?;
                     $(
                         if let Some(value) = state.$get.as_ref() {
                             // TODO: assert good or not?

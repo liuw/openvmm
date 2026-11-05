@@ -206,6 +206,15 @@ pub enum EmuCheckVtlAccessError {
         vtl: hvdef::Vtl,
         denied_flags: HvMapGpaFlags,
     },
+    /// A native hypervisor must receive a memory-intercept event for this VTL.
+    /// Unlike software VTL2 emulation, this must not become a general-protection fault.
+    #[error("native VTL {target_vtl} denied access flags {denied_flags:?}")]
+    Intercept {
+        target_vtl: u8,
+        denied_flags: HvMapGpaFlags,
+    },
+    #[error("could not check VTL memory permissions")]
+    Failed(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 #[derive(Error, Debug)]
@@ -600,9 +609,12 @@ enum Error {
     #[error("vtl permissions denied access for gpa {gpa}")]
     NoVtlAccess {
         gpa: u64,
-        intercepting_vtl: hvdef::Vtl,
+        intercepting_vtl: u8,
+        emulated: bool,
         denied_flags: HvMapGpaFlags,
     },
+    #[error("failed to query VTL permissions")]
+    VtlCheck(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("failed to access mapped memory")]
     Memory(#[source] GuestMemoryError),
 }
@@ -805,9 +817,20 @@ impl<T: EmulatorSupport, U> EmulatorCpu<'_, T, U> {
             .map_err(|e| match e {
                 EmuCheckVtlAccessError::AccessDenied { vtl, denied_flags } => Error::NoVtlAccess {
                     gpa,
-                    intercepting_vtl: vtl,
+                    intercepting_vtl: vtl.into(),
+                    emulated: vtl == hvdef::Vtl::Vtl2,
                     denied_flags,
                 },
+                EmuCheckVtlAccessError::Intercept {
+                    target_vtl,
+                    denied_flags,
+                } => Error::NoVtlAccess {
+                    gpa,
+                    intercepting_vtl: target_vtl,
+                    emulated: false,
+                    denied_flags,
+                },
+                EmuCheckVtlAccessError::Failed(error) => Error::VtlCheck(error),
             })
     }
 
@@ -1063,6 +1086,7 @@ fn inject_memory_access_fault<T: EmulatorSupport>(
         Error::NoVtlAccess {
             gpa,
             intercepting_vtl,
+            emulated,
             denied_flags,
         } => {
             tracing::trace!(
@@ -1072,11 +1096,11 @@ fn inject_memory_access_fault<T: EmulatorSupport>(
                 "Vtl permissions checking failed"
             );
 
-            let event = vtl_access_event(gva, *gpa, *intercepting_vtl, *denied_flags);
+            let event = vtl_access_event(gva, *gpa, *intercepting_vtl, *emulated, *denied_flags);
             support.inject_pending_event(event);
             true
         }
-        Error::Memory(_) => false,
+        Error::Memory(_) | Error::VtlCheck(_) => false,
     }
 }
 
@@ -1107,10 +1131,11 @@ fn gpf_event() -> hvdef::HvX64PendingEvent {
 fn vtl_access_event(
     gva: u64,
     gpa: u64,
-    intercepting_vtl: hvdef::Vtl,
+    intercepting_vtl: u8,
+    emulated: bool,
     denied_access: HvMapGpaFlags,
 ) -> hvdef::HvX64PendingEvent {
-    if intercepting_vtl != hvdef::Vtl::Vtl2 {
+    if !emulated {
         let event_header = hvdef::HvX64PendingEventMemoryInterceptPendingEventHeader::new()
             .with_event_pending(true)
             .with_event_type(hvdef::HV_X64_PENDING_EVENT_MEMORY_INTERCEPT);
@@ -1128,7 +1153,7 @@ fn vtl_access_event(
 
         let memory_event = hvdef::HvX64PendingEventMemoryIntercept {
             event_header,
-            target_vtl: intercepting_vtl.into(),
+            target_vtl: intercepting_vtl,
             access_type,
             access_flags,
             _reserved2: 0,
@@ -1174,4 +1199,30 @@ pub fn emulate_mnf_write_fast_path<T: EmulatorSupport>(
     let bit = x86emu::fast_path::emulate_fast_path_set_bit(instruction_bytes, &mut cpu);
     support.flush();
     bit
+}
+
+#[cfg(test)]
+mod native_vtl_tests {
+    use super::*;
+    use test_with_tracing::test;
+
+    #[test]
+    fn native_vtl_denial_reflects_to_the_reported_level() {
+        let flags = HvMapGpaFlags::new().with_writable(true);
+        for vtl in [1, 2, 12] {
+            let event = vtl_access_event(0x1234, 0x5678, vtl, false, flags);
+            let intercept =
+                hvdef::HvX64PendingEventMemoryIntercept::read_from_bytes(event.as_bytes()).unwrap();
+            assert_eq!(intercept.target_vtl, vtl);
+            assert_eq!(
+                intercept.event_header.event_type(),
+                hvdef::HV_X64_PENDING_EVENT_MEMORY_INTERCEPT
+            );
+            assert_eq!(intercept.access_type, HvInterceptAccessType::WRITE);
+            assert_eq!(intercept.guest_linear_address, 0x1000);
+            assert_eq!(intercept.guest_physical_address, 0x5000);
+        }
+        let software_vtl2 = vtl_access_event(0x1234, 0x5678, 2, true, flags);
+        assert_eq!(software_vtl2.as_bytes(), gpf_event().as_bytes());
+    }
 }
