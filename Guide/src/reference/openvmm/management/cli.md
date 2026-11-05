@@ -122,6 +122,28 @@ describes the source definitions.
   SNP GHCB CPUID requests so they are forwarded to OpenVMM. The default is
   offloading enabled. This diagnostic parameter is meaningful only with
   `--isolation snp`.
+* `--hypervisor mshv:vtl_mask=<MASK>`: Allow native guest VTLs using the
+  tracked MSHV VTL kernel interface. The decimal or `0x`-prefixed 16-bit mask
+  must include VTL0; its default is `1`, preserving VTL0-only behavior.
+  The kernel rejects unsupported bits rather than silently dropping them.
+  The current hypervisor creation ABI supports VTL0, VTL1, and VTL2; the
+  management interface is not limited to those named levels.
+
+  For a Windows guest intended to run VBS, add
+  `--hypervisor mshv:vtl_mask=3 --hv` to its normal x86_64 UEFI configuration.
+  This allows VTL1 and advertises guest VSM and VP-start privileges.
+  Windows still controls whether and when VBS is enabled,
+  including its own firmware and security-policy requirements. The host
+  hypervisor must support guest VSM. This is native guest VTL support, not
+  `--nested-virt`, `--isolation vbs`, or an OpenHCL `--vtl2` boot.
+
+  This requires the matching kernel changes, a non-isolated x86_64 partition,
+  Hyper-V enlightenments, and no nested virtualization. Older kernels fail
+  creation; there is no fallback that silently disables VTL support.
+  Guest memory is pinned. In-place VM reset, VTL scrub, and save/restore are
+  not supported in this mode; recreate the partition instead.
+  Native transitions remain hypervisor-managed. This mode is experimental;
+  Windows VBS boot and end-to-end security validation remain required.
 * `--nested-virt`: Expose hardware virtualization (VMX/SVM) to the guest so it
   can run its own hypervisor (Hyper-V, KVM, etc.). Only supported on `x86_64`,
   and only by backends that support nested virtualization (currently WHP,

@@ -48,6 +48,8 @@ pub struct MshvHandle {
     pub mshv: std::fs::File,
     /// Disable MSHV handling of SNP GHCB CPUID requests.
     pub snp_disable_cpuid_offload: bool,
+    /// Native guest VTLs allowed at creation, including VTL0.
+    pub vtl_mask: u16,
 }
 
 impl ResourceId<HypervisorKind> for MshvHandle {
