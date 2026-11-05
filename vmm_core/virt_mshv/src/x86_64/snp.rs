@@ -1068,6 +1068,7 @@ impl MshvProcessor<'_> {
     fn dispatch_snp_hypercall(&mut self, regs: &mut HvX64RegisterPage) -> (u16, u8) {
         let mut handler = MshvHypercallHandler {
             partition: self.partition,
+            vtl: VtlId::BASE,
             reg_page: regs,
             caller_vp: self.vpindex,
             isolated: true,
@@ -1139,7 +1140,8 @@ impl MshvProcessor<'_> {
             }
             HvMessageType::HvMessageTypeSynicSintDeliverable => {
                 let info = exit.as_message::<hvdef::HvX64SynicSintDeliverableMessage>();
-                self.handle_sint_deliverable(info.deliverable_sints);
+                self.handle_sint_deliverable(0, info.deliverable_sints)
+                    .map_err(|error| dev.fatal_error(Box::new(error)))?;
                 Ok(())
             }
             HvMessageType::HvMessageTypeX64ApicEoi => {

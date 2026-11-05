@@ -12,6 +12,7 @@ use crate::Error;
 use crate::ErrorInner;
 use crate::MshvPartition;
 use crate::VcpuFdExt;
+use crate::vtl::VtlId;
 use hvdef::HvPartitionPropertyCode;
 use hvdef::HvX64RegisterName;
 use hvdef::hypercall::HvRegisterAssoc;
@@ -20,7 +21,24 @@ use virt::x86::vm;
 use virt::x86::vm::AccessVmState;
 use zerocopy::FromZeros;
 
-impl MshvPartition {
+/// Partition register state for a selected VTL.
+pub struct MshvVmStateAccess<'a> {
+    partition: &'a MshvPartition,
+    vtl: VtlId,
+}
+
+impl<'a> MshvVmStateAccess<'a> {
+    pub(crate) fn new(partition: &'a MshvPartition, vtl: VtlId) -> Self {
+        Self { partition, vtl }
+    }
+
+    fn validate_vtl(&self) -> Result<(), Error> {
+        if self.partition.inner.vtl_mask & self.vtl.mask() == 0 {
+            return Err(ErrorInner::NotSupported.into());
+        }
+        Ok(())
+    }
+
     fn get_vm_register_state<T, const N: usize>(&self) -> Result<T, Error>
     where
         T: HvRegisterState<HvX64RegisterName, N>,
@@ -32,10 +50,14 @@ impl MshvPartition {
             value: FromZeros::new_zeroed(),
         });
 
-        self.inner
-            .bsp_vcpufd
-            .get_hvdef_regs(&mut assoc[..])
-            .map_err(ErrorInner::Register)?;
+        self.validate_vtl()?;
+        let inner = &self.partition.inner;
+        if inner.vtl_mask == 1 {
+            inner.bsp_vcpufd.get_hvdef_regs(&mut assoc)
+        } else {
+            crate::vtl::get_registers(&inner.bsp_vcpufd, 0, self.vtl, &mut assoc)
+        }
+        .map_err(ErrorInner::Register)?;
 
         regs.set_values(assoc.iter().map(|assoc| assoc.value));
         Ok(regs)
@@ -53,22 +75,33 @@ impl MshvPartition {
 
         regs.get_values(assoc.iter_mut().map(|assoc| &mut assoc.value));
 
-        self.inner
-            .bsp_vcpufd
-            .set_hvdef_regs(&assoc[..])
-            .map_err(ErrorInner::Register)?;
+        self.validate_vtl()?;
+        let inner = &self.partition.inner;
+        if inner.vtl_mask == 1 {
+            inner.bsp_vcpufd.set_hvdef_regs(&assoc)
+        } else {
+            crate::vtl::set_registers(&inner.bsp_vcpufd, 0, self.vtl, &assoc)
+        }
+        .map_err(ErrorInner::Register)?;
         Ok(())
     }
 }
 
-impl AccessVmState for &'_ MshvPartition {
+impl AccessVmState for MshvVmStateAccess<'_> {
     type Error = Error;
 
     fn caps(&self) -> &virt::PartitionCapabilities {
-        &self.inner.caps
+        &self.partition.inner.caps
     }
 
     fn commit(&mut self) -> Result<(), Self::Error> {
+        self.validate_vtl()
+    }
+
+    fn check_save_restore(&self) -> Result<(), Self::Error> {
+        if self.partition.inner.vtl_mask != 1 {
+            return Err(ErrorInner::VtlStateSaveRestoreUnsupported.into());
+        }
         Ok(())
     }
 
@@ -81,7 +114,9 @@ impl AccessVmState for &'_ MshvPartition {
     }
 
     fn reftime(&mut self) -> Result<vm::ReferenceTime, Self::Error> {
+        self.validate_vtl()?;
         let ref_time = self
+            .partition
             .inner
             .vmfd
             .get_partition_property(HvPartitionPropertyCode::ReferenceTime.0)
@@ -90,7 +125,9 @@ impl AccessVmState for &'_ MshvPartition {
     }
 
     fn set_reftime(&mut self, value: &vm::ReferenceTime) -> Result<(), Self::Error> {
-        self.inner
+        self.validate_vtl()?;
+        self.partition
+            .inner
             .vmfd
             .set_partition_property(HvPartitionPropertyCode::ReferenceTime.0, value.value)
             .map_err(|e| ErrorInner::SetPartitionProperty(e.into()))?;

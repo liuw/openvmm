@@ -3,16 +3,23 @@
 
 use crate::Error;
 use crate::ErrorInner;
+use crate::KernelError;
+use crate::MshvPartitionInner;
 use crate::MshvProcessor;
+use crate::MshvVpInner;
 use crate::VcpuFdExt;
+use crate::vtl::VtlId;
 use hvdef::HvX64RegisterName;
 use hvdef::hypercall::HvRegisterAssoc;
 use mshv_bindings::MSHV_VP_STATE_SIEFP;
 use mshv_bindings::MSHV_VP_STATE_SIMP;
 use mshv_bindings::MSHV_VP_STATE_SYNTHETIC_TIMERS;
 use mshv_bindings::mshv_get_set_vp_state;
+use mshv_ioctls::VcpuFd;
 use std::ptr::NonNull;
+use std::sync::Arc;
 use std::sync::OnceLock;
+use virt::VpIndex;
 use virt::state::HvRegisterState;
 use virt::vp::ApicRegisters;
 use virt::x86::vp;
@@ -20,7 +27,67 @@ use virt::x86::vp::AccessVpState;
 use zerocopy::FromZeros;
 use zerocopy::IntoBytes;
 
-impl MshvProcessor<'_> {
+/// State access to an explicitly selected VTL, independent of execution VTL.
+pub struct MshvVpStateAccess<'a> {
+    partition: &'a MshvPartitionInner,
+    inner: &'a MshvVpInner,
+    vcpufd: &'a VcpuFd,
+    vpindex: VpIndex,
+    vtl: VtlId,
+    flush_error: Option<Arc<KernelError>>,
+}
+
+impl<'a> MshvVpStateAccess<'a> {
+    pub(crate) fn new(processor: &'a mut MshvProcessor<'_>, vtl: VtlId) -> Self {
+        // A cancelled run can leave a partly emulated exit in the register
+        // cache. The infallible accessor constructor must retain flush errors.
+        let flush_error = processor
+            .runner
+            .flush_native_registers(processor.vpindex)
+            .err()
+            .map(Arc::new);
+        Self {
+            partition: processor.partition,
+            inner: processor.inner,
+            vcpufd: processor.runner.vcpufd,
+            vpindex: processor.vpindex,
+            vtl,
+            flush_error,
+        }
+    }
+
+    fn validate_vtl(&self) -> Result<(), Error> {
+        if let Some(error) = &self.flush_error {
+            return Err(ErrorInner::VtlStateFlush(error.clone()).into());
+        }
+        if self.partition.vtl_mask & self.vtl.mask() == 0 {
+            return Err(ErrorInner::NotSupported.into());
+        }
+        Ok(())
+    }
+
+    fn get_regs(&self, registers: &mut [HvRegisterAssoc]) -> Result<(), Error> {
+        self.validate_vtl()?;
+        if self.partition.vtl_mask == 1 {
+            self.vcpufd.get_hvdef_regs(registers)
+        } else {
+            crate::vtl::get_registers(self.vcpufd, self.vpindex.index(), self.vtl, registers)
+        }
+        .map_err(ErrorInner::Register)?;
+        Ok(())
+    }
+
+    fn set_regs(&self, registers: &[HvRegisterAssoc]) -> Result<(), Error> {
+        self.validate_vtl()?;
+        if self.partition.vtl_mask == 1 {
+            self.vcpufd.set_hvdef_regs(registers)
+        } else {
+            crate::vtl::set_registers(self.vcpufd, self.vpindex.index(), self.vtl, registers)
+        }
+        .map_err(ErrorInner::Register)?;
+        Ok(())
+    }
+
     pub(crate) fn set_register_state<T, const N: usize>(&self, regs: &T) -> Result<(), Error>
     where
         T: HvRegisterState<HvX64RegisterName, N>,
@@ -33,10 +100,7 @@ impl MshvProcessor<'_> {
 
         regs.get_values(assoc.iter_mut().map(|assoc| &mut assoc.value));
 
-        self.runner
-            .vcpufd
-            .set_hvdef_regs(&assoc[..])
-            .map_err(ErrorInner::Register)?;
+        self.set_regs(&assoc)?;
 
         Ok(())
     }
@@ -52,28 +116,28 @@ impl MshvProcessor<'_> {
             value: FromZeros::new_zeroed(),
         });
 
-        self.runner
-            .vcpufd
-            .get_hvdef_regs(&mut assoc[..])
-            .map_err(ErrorInner::Register)?;
+        self.get_regs(&mut assoc)?;
 
         regs.set_values(assoc.iter().map(|assoc| assoc.value));
         Ok(regs)
     }
 
     fn set_state(&self, ty: u32, data: &[u8]) -> Result<(), Error> {
+        self.validate_vtl()?;
         // The kernel requires a page-aligned buffer for VP state operations.
         let mut buf = PageAlignedBuffer::new(data.len());
         buf.as_mut_bytes().copy_from_slice(data);
 
-        let vp_state = mshv_get_set_vp_state {
+        let mut vp_state = mshv_get_set_vp_state {
             type_: ty as u8,
             buf_sz: buf.aligned_len() as u32,
             buf_ptr: buf.as_ptr() as u64,
             ..Default::default()
         };
-        self.runner
-            .vcpufd
+        if self.partition.vtl_mask != 1 {
+            crate::vtl::select_state(&mut vp_state, self.vtl);
+        }
+        self.vcpufd
             .set_vp_state_ioctl(&vp_state)
             .map_err(|e| ErrorInner::SetVpState {
                 error: e.into(),
@@ -88,6 +152,7 @@ impl MshvProcessor<'_> {
     }
 
     fn get_state(&self, ty: u32, size: usize) -> Result<PageAlignedBuffer, Error> {
+        self.validate_vtl()?;
         // The kernel requires a page-aligned buffer for VP state operations.
         let mut buf = PageAlignedBuffer::new(size);
         let mut vp_state = mshv_get_set_vp_state {
@@ -96,8 +161,10 @@ impl MshvProcessor<'_> {
             buf_ptr: buf.as_mut_ptr() as u64,
             ..Default::default()
         };
-        self.runner
-            .vcpufd
+        if self.partition.vtl_mask != 1 {
+            crate::vtl::select_state(&mut vp_state, self.vtl);
+        }
+        self.vcpufd
             .get_vp_state_ioctl(&mut vp_state)
             .map_err(|e| ErrorInner::GetVpState {
                 error: e.into(),
@@ -177,7 +244,7 @@ impl Drop for PageAlignedBuffer {
     }
 }
 
-impl AccessVpState for &'_ mut MshvProcessor<'_> {
+impl AccessVpState for MshvVpStateAccess<'_> {
     type Error = Error;
 
     fn caps(&self) -> &virt::PartitionCapabilities {
@@ -185,6 +252,13 @@ impl AccessVpState for &'_ mut MshvProcessor<'_> {
     }
 
     fn commit(&mut self) -> Result<(), Self::Error> {
+        self.validate_vtl()
+    }
+
+    fn check_save_restore(&self) -> Result<(), Self::Error> {
+        if self.partition.vtl_mask != 1 {
+            return Err(ErrorInner::VtlStateSaveRestoreUnsupported.into());
+        }
         Ok(())
     }
 
@@ -239,10 +313,7 @@ impl AccessVpState for &'_ mut MshvProcessor<'_> {
             pad: [0; 3],
             value: FromZeros::new_zeroed(),
         }];
-        self.runner
-            .vcpufd
-            .get_hvdef_regs(&mut assoc)
-            .map_err(ErrorInner::Register)?;
+        self.get_regs(&mut assoc)?;
         let apic_base = assoc[0].value.as_u64();
 
         // Get the LAPIC state page.
@@ -255,13 +326,10 @@ impl AccessVpState for &'_ mut MshvProcessor<'_> {
     fn set_apic(&mut self, value: &vp::Apic) -> Result<(), Self::Error> {
         // Set the APIC base register first to set the APIC mode before
         // updating the APIC register state.
-        self.runner
-            .vcpufd
-            .set_hvdef_regs(&[HvRegisterAssoc::from((
-                HvX64RegisterName::ApicBase,
-                value.apic_base,
-            ))])
-            .map_err(ErrorInner::Register)?;
+        self.set_regs(&[HvRegisterAssoc::from((
+            HvX64RegisterName::ApicBase,
+            value.apic_base,
+        ))])?;
 
         // Preserve the current NMI pending state across the restore.
         let nmi_pending = self.get_lapic()?.hv_apic_nmi_pending();
@@ -382,14 +450,16 @@ impl AccessVpState for &'_ mut MshvProcessor<'_> {
     }
 
     fn synic_message_queues(&mut self) -> Result<vp::SynicMessageQueues, Self::Error> {
-        Ok(self.inner.message_queues.save())
+        self.validate_vtl()?;
+        Ok(self.inner.message_queues[usize::from(self.vtl.value())].save())
     }
 
     fn set_synic_message_queues(
         &mut self,
         value: &vp::SynicMessageQueues,
     ) -> Result<(), Self::Error> {
-        self.inner.message_queues.restore(value);
+        self.validate_vtl()?;
+        self.inner.message_queues[usize::from(self.vtl.value())].restore(value);
         Ok(())
     }
 

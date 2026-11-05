@@ -6,6 +6,9 @@
 mod vm_state;
 mod vp_state;
 
+pub use vm_state::MshvVmStateAccess;
+pub use vp_state::MshvVpStateAccess;
+
 use crate::Error;
 use crate::ErrorInner;
 use crate::LinuxMshv;
@@ -19,6 +22,9 @@ use crate::MshvVpRunner;
 use crate::VcpuFdExt;
 use crate::common_synthetic_features;
 use crate::create_vm_with_retry;
+use crate::vtl::PartitionVtlExt;
+use crate::vtl::VpVtlExt;
+use crate::vtl::VtlId;
 
 use guestmem::DoorbellRegistration;
 use guestmem::GuestMemory;
@@ -116,6 +122,7 @@ impl virt::Hypervisor for LinuxMshv {
             _ => None,
         };
         let isolation = config.isolation.isolation_type();
+        validate_vtl_config(self.vtl_mask, &config)?;
         validate_snp_cpuid_offload_config(isolation, self.snp_disable_cpuid_offload)?;
         validate_nested_virt_config(config.nested_virt, config.hv_config.as_ref())?;
         let snp = isolation == virt::IsolationType::Snp;
@@ -130,6 +137,7 @@ impl virt::Hypervisor for LinuxMshv {
                 x2apic,
                 smt: config.processor_topology.smt_enabled(),
                 nested: config.nested_virt,
+                vtl_mask: self.vtl_mask,
             },
         )?;
 
@@ -145,13 +153,7 @@ impl virt::Hypervisor for LinuxMshv {
                 // Limit the mask to features L0 reports as assignable.
                 self.mshv.make_default_synthetic_features_mask()
             } else {
-                u64::from(
-                    common_synthetic_features()
-                        .with_access_partition_reference_tsc(true)
-                        .with_access_guest_idle_reg(true)
-                        .with_access_frequency_regs(true)
-                        .with_enable_extended_gva_ranges_for_flush_virtual_address_list(true),
-                )
+                u64::from(nonisolated_synthetic_features(self.vtl_mask))
             };
 
             vmfd.set_partition_property(
@@ -163,6 +165,15 @@ impl virt::Hypervisor for LinuxMshv {
 
         vmfd.initialize()
             .map_err(|e| ErrorInner::CreateVMInitFailed(e.into()))?;
+        if self.vtl_mask != 1 {
+            let state = vmfd.vtl_state().map_err(ErrorInner::Vtl)?;
+            if state.supported_vtls != self.vtl_mask || state.enabled_vtls != 1 {
+                return Err(ErrorInner::InvalidConfiguration(
+                    "kernel did not honor the requested native VTL mask",
+                )
+                .into());
+            }
+        }
 
         // Guest hypervisors probe architectural MSRs that L0 may not virtualize.
         if config.nested_virt {
@@ -234,7 +245,7 @@ impl virt::Hypervisor for LinuxMshv {
         } else {
             MshvProtoPartitionIsolation::None
         };
-        let mut proto = MshvProtoPartition::new(config, vmfd)?;
+        let mut proto = MshvProtoPartition::new(config, vmfd, self.vtl_mask)?;
         proto.isolation = isolation;
         Ok(proto)
     }
@@ -244,11 +255,22 @@ impl virt::Hypervisor for LinuxMshv {
     }
 }
 
-#[derive(Default)]
 struct PartitionCreateOptions {
     x2apic: bool,
     smt: bool,
     nested: bool,
+    vtl_mask: u16,
+}
+
+impl Default for PartitionCreateOptions {
+    fn default() -> Self {
+        Self {
+            x2apic: false,
+            smt: false,
+            nested: false,
+            vtl_mask: 1,
+        }
+    }
 }
 
 fn partition_create_args(
@@ -287,7 +309,7 @@ fn partition_create_args(
         pt_flags |= 1 << mshv_bindings::MSHV_PT_BIT_NESTED_VIRTUALIZATION;
     }
 
-    Ok(mshv_bindings::mshv_create_partition_v2 {
+    let mut args = mshv_bindings::mshv_create_partition_v2 {
         pt_flags: pt_flags | 1 << mshv_bindings::MSHV_PT_BIT_CPU_AND_XSAVE_FEATURES,
         pt_isolation: if snp {
             mshv_bindings::MSHV_PT_ISOLATION_SNP as u64
@@ -301,7 +323,35 @@ fn partition_create_args(
         ],
         pt_disabled_xsave: !u64::from(supported_xsave_features()),
         ..Default::default()
-    })
+    };
+    crate::vtl::configure_partition(&mut args, options.vtl_mask).map_err(ErrorInner::Vtl)?;
+    Ok(args)
+}
+
+fn validate_vtl_config(mask: u16, config: &ProtoPartitionConfig<'_>) -> Result<(), Error> {
+    if mask & 1 == 0 {
+        return Err(ErrorInner::InvalidConfiguration("VTL mask must include VTL0").into());
+    }
+    if mask != 1
+        && (config.isolation.is_isolated() || config.nested_virt || config.hv_config.is_none())
+    {
+        return Err(ErrorInner::InvalidConfiguration(
+            "native VTLs require hv_config, no isolation, and no nested virtualization",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn nonisolated_synthetic_features(vtl_mask: u16) -> hvdef::HvPartitionSyntheticProcessorFeatures {
+    common_synthetic_features()
+        .with_access_partition_reference_tsc(true)
+        .with_access_guest_idle_reg(true)
+        .with_access_frequency_regs(true)
+        .with_enable_extended_gva_ranges_for_flush_virtual_address_list(true)
+        // The current EXO ABI ties AccessVsm specifically to its VTL1 override.
+        .with_access_vsm(vtl_mask & VtlId::from(Vtl::Vtl1).mask() != 0)
+        .with_start_virtual_processor(vtl_mask != 1)
 }
 
 fn snp_synthetic_features() -> hvdef::HvPartitionSyntheticProcessorFeatures {
@@ -599,7 +649,7 @@ impl ProtoPartition for MshvProtoPartition<'_> {
             caps
         };
 
-        let apic_id_map = self
+        let apic_id_map: Vec<_> = self
             .config
             .processor_topology
             .vps_arch()
@@ -629,10 +679,15 @@ impl ProtoPartition for MshvProtoPartition<'_> {
             )),
             caps,
             synic_ports: Default::default(),
-            software_devices: ApicSoftwareDevices::new(apic_id_map),
+            software_devices: (0..u16::BITS - self.vtl_mask.leading_zeros())
+                .map(|_| ApicSoftwareDevices::new(apic_id_map.clone()))
+                .collect(),
             isolation,
             time_frozen: Mutex::new(true),
             reset_with_scrub: false.into(),
+            vtl_mask: self.vtl_mask,
+            vtl_quiescing: false.into(),
+            vtl_update_lock: Mutex::new(()),
         });
         inner.add_snp_vmsa_mapping()?;
 
@@ -675,26 +730,32 @@ impl virt::Partition for MshvPartition {
     fn supports_reset(&self) -> Option<&dyn virt::ResetPartition<Error = Error>> {
         // TODO: Support resetting SNP launch state and rebuilding the protected
         // guest before advertising reset support.
-        self.inner.isolation.snp().is_none().then_some(self)
+        (self.inner.isolation.snp().is_none() && self.inner.vtl_mask == 1).then_some(self)
     }
 
     fn doorbell_registration(
         self: &Arc<Self>,
-        _minimum_vtl: Vtl,
+        minimum_vtl: Vtl,
     ) -> Option<Arc<dyn DoorbellRegistration>> {
-        Some(self.clone())
+        // MSHV_IOEVENTFD does not carry a minimum-VTL filter.
+        (minimum_vtl == Vtl::Vtl0).then(|| self.clone() as Arc<dyn DoorbellRegistration>)
     }
 
     fn caps(&self) -> &virt::PartitionCapabilities {
         &self.inner.caps
     }
 
-    fn request_msi(&self, _vtl: Vtl, request: MsiRequest) {
-        self.inner.request_msi(request)
+    fn request_msi(&self, vtl: Vtl, request: MsiRequest) {
+        self.inner.request_msi_vtl(vtl.into(), request)
     }
 
-    fn as_signal_msi(&self, _vtl: Vtl) -> Option<Arc<dyn SignalMsi>> {
-        Some(self.inner.clone())
+    fn as_signal_msi(&self, vtl: Vtl) -> Option<Arc<dyn SignalMsi>> {
+        (self.inner.vtl_mask & (1 << vtl as u8) != 0).then(|| {
+            Arc::new(VtlMsiTarget {
+                partition: self.inner.clone(),
+                vtl: vtl.into(),
+            }) as Arc<dyn SignalMsi>
+        })
     }
 
     fn irqfd(&self) -> Option<Arc<dyn virt::irqfd::IrqFd>> {
@@ -733,6 +794,41 @@ impl virt::X86Partition for MshvPartition {
 }
 
 impl MshvPartition {
+    /// Accesses a native VTL register bank while the VP run threads are stopped.
+    pub fn access_vtl_state(&self, vtl: VtlId) -> MshvVmStateAccess<'_> {
+        MshvVmStateAccess::new(self, vtl)
+    }
+
+    /// Queries tracked native VTL state. Stop all VP run threads first.
+    pub fn vtl_state(&self) -> Result<crate::vtl::PartitionVtlState, Error> {
+        self.inner
+            .vmfd
+            .vtl_state()
+            .map_err(|error| ErrorInner::Vtl(error).into())
+    }
+
+    /// Enables an allowed native VTL, quiescing VP runs during the ioctl.
+    pub fn enable_vtl(
+        &self,
+        vtl: VtlId,
+        flags: hvdef::hypercall::EnablePartitionVtlFlags,
+    ) -> Result<(), Error> {
+        self.inner
+            .enable_guest_vtl(vtl, flags)
+            .map_err(|error| ErrorInner::Vtl(crate::vtl::VtlError::Hypervisor(error)).into())
+    }
+
+    /// Updates lower-VTL permissions. Stop all VPs first; failures report the
+    /// committed prefix and must not be retried as if no pages were changed.
+    pub fn modify_vtl_protection(
+        &self,
+        vtl: VtlId,
+        pages: &[u64],
+        flags: hvdef::HvMapGpaFlags,
+    ) -> Result<(), crate::vtl::ProtectionError> {
+        self.inner.vmfd.modify_vtl_protection(vtl, pages, flags)
+    }
+
     pub(super) fn reset_arch_state(&self, scrubbed: bool) -> Result<(), Error> {
         use virt::x86::vm::AccessVmState;
 
@@ -774,16 +870,56 @@ impl Hv1 for MshvPartition {
 }
 
 impl virt::DeviceBuilder for MshvPartition {
-    fn build(&self, _vtl: Vtl, device_id: u64) -> Result<Self::Device, Self::Error> {
-        Ok(self
-            .inner
-            .software_devices
-            .new_device(self.inner.clone(), device_id)
+    fn build(&self, vtl: Vtl, device_id: u64) -> Result<Self::Device, Self::Error> {
+        if self.inner.vtl_mask & (1 << vtl as u8) == 0 {
+            return Err(ErrorInner::NotSupported.into());
+        }
+        Ok(self.inner.software_devices[vtl as usize]
+            .new_device(
+                Arc::new(VtlMsiTarget {
+                    partition: self.inner.clone(),
+                    vtl: vtl.into(),
+                }),
+                device_id,
+            )
             .map_err(ErrorInner::NewDevice)?)
     }
 }
 
 impl MshvPartitionInner {
+    fn request_msi_vtl(&self, vtl: u8, request: MsiRequest) {
+        if self.vtl_mask & (1 << vtl) == 0 {
+            tracelimit::error_ratelimited!(vtl, "MSI targets an unsupported VTL");
+            return;
+        }
+        if vtl == 0 {
+            return self.request_msi(request);
+        }
+        let (address, data) = request.as_x86();
+        let input = hvdef::hypercall::AssertVirtualInterrupt {
+            partition_id: 0,
+            interrupt_control: request.hv_x86_interrupt_control(),
+            destination_address: address.virt_destination().into(),
+            requested_vector: data.vector().into(),
+            target_vtl: vtl,
+            rsvd0: 0,
+            rsvd1: 0,
+        };
+        let mut args = mshv_bindings::mshv_root_hvcall {
+            code: hvdef::HypercallCode::HvCallAssertVirtualInterrupt.0,
+            in_sz: size_of_val(&input) as u16,
+            in_ptr: std::ptr::from_ref(&input) as u64,
+            ..Default::default()
+        };
+        if let Err(error) = self.vmfd.hvcall(&mut args) {
+            tracelimit::warn_ratelimited!(
+                vtl,
+                error = &error as &dyn std::error::Error,
+                "failed to request MSI"
+            );
+        }
+    }
+
     fn request_msi(&self, request: MsiRequest) {
         let (address, data) = request.as_x86();
         let control = request.hv_x86_interrupt_control();
@@ -804,6 +940,18 @@ impl MshvPartitionInner {
                 "failed to request msi"
             );
         }
+    }
+}
+
+struct VtlMsiTarget {
+    partition: Arc<MshvPartitionInner>,
+    vtl: u8,
+}
+
+impl SignalMsi for VtlMsiTarget {
+    fn signal_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
+        self.partition
+            .request_msi_vtl(self.vtl, MsiRequest { address, data });
     }
 }
 
@@ -875,6 +1023,7 @@ impl virt::BindProcessor for MshvProcessorBinder {
             } else {
                 None
             },
+            native_registers: None,
         };
 
         let this = MshvProcessor {
@@ -882,7 +1031,10 @@ impl virt::BindProcessor for MshvProcessorBinder {
             inner,
             vpindex: self.vpindex,
             runner,
-            deliverability_notifications: HvDeliverabilityNotificationsRegister::new(),
+            deliverability_notifications: vec![
+                HvDeliverabilityNotificationsRegister::new();
+                inner.message_queues.len()
+            ],
         };
 
         if this.partition.isolation.snp().is_none() {
@@ -894,6 +1046,78 @@ impl virt::BindProcessor for MshvProcessorBinder {
 }
 
 impl MshvProcessor<'_> {
+    /// Accesses a native VTL register bank without changing execution VTL.
+    pub fn access_vtl_state(&mut self, vtl: VtlId) -> MshvVpStateAccess<'_> {
+        MshvVpStateAccess::new(self, vtl)
+    }
+
+    /// Queries this stopped VP's authoritative native VTL sets.
+    pub fn vtl_state(&self) -> Result<crate::vtl::VpVtlState, Error> {
+        self.runner
+            .vcpufd
+            .vtl_state()
+            .map_err(|error| ErrorInner::Vtl(error).into())
+    }
+
+    /// Creates a native secure VTL context on this stopped VP.
+    pub fn enable_vtl(
+        &mut self,
+        vtl: VtlId,
+        context: &hvdef::hypercall::InitialVpContextX64,
+    ) -> Result<(), Error> {
+        self.runner
+            .flush_native_registers(self.vpindex)
+            .map_err(ErrorInner::Register)?;
+        self.runner
+            .vcpufd
+            .enable_vtl(vtl, context)
+            .map_err(ErrorInner::Vtl)?;
+        Ok(())
+    }
+
+    /// Starts an enabled VTL with the supplied initial context.
+    pub fn start_vtl(
+        &mut self,
+        vtl: VtlId,
+        context: &hvdef::hypercall::InitialVpContextX64,
+    ) -> Result<(), Error> {
+        self.runner
+            .flush_native_registers(self.vpindex)
+            .map_err(ErrorInner::Register)?;
+        self.runner
+            .vcpufd
+            .start_vtl(vtl, context)
+            .map_err(ErrorInner::Vtl)?;
+        self.runner.native_registers = None;
+        Ok(())
+    }
+
+    /// Discards a secure VP VTL while retaining its partition-level enablement.
+    pub fn disable_vtl(&mut self, vtl: VtlId) -> Result<(), Error> {
+        self.runner
+            .flush_native_registers(self.vpindex)
+            .map_err(ErrorInner::Register)?;
+        self.runner
+            .vcpufd
+            .disable_vtl(vtl)
+            .map_err(ErrorInner::Vtl)?;
+        self.runner.native_registers = None;
+        Ok(())
+    }
+
+    /// Selects an enabled native VTL for the next resume. The caller must own
+    /// the stopped VP; guest VTL call/return remains hypervisor-managed.
+    pub fn switch_vtl(&mut self, vtl: VtlId) -> Result<(), Error> {
+        self.runner
+            .flush_native_registers(self.vpindex)
+            .map_err(ErrorInner::Register)?;
+        self.runner
+            .vcpufd
+            .switch_vtl(vtl)
+            .map_err(ErrorInner::Vtl)?;
+        Ok(())
+    }
+
     fn reset_apic(&self) -> Result<(), Error> {
         let apic_base =
             virt::vp::Apic::at_reset(&self.partition.caps, &self.inner.vp_info).apic_base;
@@ -945,10 +1169,15 @@ impl MshvProcessor<'_> {
             ux_gm: &self.partition.gm,
         };
 
+        let vtl = self.runner.active_vtl();
+        let vcpufd = self.runner.vcpufd;
+        let (reg_page, extra_registers) = self.runner.emulation_registers();
         let mut support = MshvEmulationState {
             partition: self.partition,
-            vcpufd: self.runner.vcpufd,
-            reg_page: self.runner.reg_page(),
+            vcpufd,
+            reg_page,
+            extra_registers,
+            vtl,
             vp_index: self.vpindex,
             message,
             interruption_pending,
@@ -965,9 +1194,38 @@ impl MshvProcessor<'_> {
             return self.handle_snp_exit(exit, dev).await;
         }
 
+        if self.partition.vtl_mask != 1
+            && matches!(
+                exit.header.typ,
+                HvMessageType::HvMessageTypeUnrecoverableException
+                    | HvMessageType::HvMessageTypeX64IoPortIntercept
+                    | HvMessageType::HvMessageTypeUnmappedGpa
+                    | HvMessageType::HvMessageTypeGpaIntercept
+                    | HvMessageType::HvMessageTypeSynicSintDeliverable
+                    | HvMessageType::HvMessageTypeHypercallIntercept
+            )
+        {
+            let header = exit.as_message::<hvdef::HvX64InterceptMessageHeader>();
+            let vtl = VtlId::try_from(header.execution_state.vtl())
+                .map_err(|error| dev.fatal_error(Box::new(error)))?;
+            if self.partition.vtl_mask & vtl.mask() == 0 {
+                return Err(dev.fatal_error(Box::new(Error::from(
+                    ErrorInner::InvalidConfiguration(
+                        "exit reported a VTL outside the creation mask",
+                    ),
+                ))));
+            }
+            self.runner.native_registers = Some(
+                crate::vtl::RegisterCache::read(self.runner.vcpufd, self.vpindex.index(), vtl)
+                    .map_err(|error| dev.fatal_error(Box::new(error)))?,
+            );
+        }
+
         match exit.header.typ {
             HvMessageType::HvMessageTypeUnrecoverableException => {
-                return Err(VpHaltReason::TripleFault { vtl: Vtl::Vtl0 });
+                let vtl = Vtl::try_from(self.runner.active_vtl().value())
+                    .map_err(|error| dev.fatal_error(Box::new(error)))?;
+                return Err(VpHaltReason::TripleFault { vtl });
             }
             HvMessageType::HvMessageTypeX64IoPortIntercept => {
                 self.handle_io_port_intercept(exit, dev).await?;
@@ -978,7 +1236,11 @@ impl MshvProcessor<'_> {
             HvMessageType::HvMessageTypeSynicSintDeliverable => {
                 tracing::trace!("SYNIC_SINT_DELIVERABLE");
                 let info = exit.as_message::<hvdef::HvX64SynicSintDeliverableMessage>();
-                self.handle_sint_deliverable(info.deliverable_sints);
+                self.handle_sint_deliverable(
+                    self.runner.active_vtl().value(),
+                    info.deliverable_sints,
+                )
+                .map_err(|error| dev.fatal_error(Box::new(error)))?;
             }
             HvMessageType::HvMessageTypeHypercallIntercept => {
                 tracing::trace!("HYPERCALL_INTERCEPT");
@@ -989,7 +1251,9 @@ impl MshvProcessor<'_> {
                 dev.handle_eoi(msg.interrupt_vector);
             }
             exit_type => {
-                panic!("Unhandled vcpu exit code {exit_type:?}");
+                return Err(
+                    dev.fatal_error(anyhow::anyhow!("unhandled MSHV exit {exit_type:?}").into())
+                );
             }
         }
         Ok(())
@@ -1046,6 +1310,7 @@ impl MshvProcessor<'_> {
             info.header.execution_state.cr0_pe() && info.header.execution_state.efer_lma();
         let mut handler = MshvHypercallHandler {
             partition: self.partition,
+            vtl: self.runner.active_vtl(),
             reg_page: self.runner.reg_page(),
             caller_vp: self.vpindex,
             isolated: false,
@@ -1069,6 +1334,8 @@ struct MshvEmulationState<'a> {
     partition: &'a MshvPartitionInner,
     vcpufd: &'a VcpuFd,
     reg_page: &'a mut HvX64RegisterPage,
+    extra_registers: Option<&'a mut crate::vtl::ExtraRegisters>,
+    vtl: VtlId,
     vp_index: VpIndex,
     message: &'a HvMessage,
     interruption_pending: bool,
@@ -1126,6 +1393,8 @@ impl EmulatorSupport for MshvEmulationState<'_> {
         assert!(reg < 16);
         if reg < 6 {
             self.reg_page.xmm[reg]
+        } else if let Some(extra) = &self.extra_registers {
+            extra.xmm[reg - 6]
         } else {
             let name = HvX64RegisterName(HvX64RegisterName::Xmm0.0 + reg as u32);
             let mut assoc = [HvRegisterAssoc::from((name, 0u128))];
@@ -1139,6 +1408,9 @@ impl EmulatorSupport for MshvEmulationState<'_> {
         if reg < 6 {
             self.reg_page.xmm[reg] = value;
             self.reg_page.dirty.set_xmm(true);
+        } else if let Some(extra) = &mut self.extra_registers {
+            extra.xmm[reg - 6] = value;
+            extra.xmm_dirty = true;
         } else {
             let name = HvX64RegisterName(HvX64RegisterName::Xmm0.0 + reg as u32);
             let assoc = [HvRegisterAssoc::from((name, value))];
@@ -1217,9 +1489,41 @@ impl EmulatorSupport for MshvEmulationState<'_> {
 
     fn check_vtl_access(
         &mut self,
-        _gpa: u64,
-        _mode: TranslateMode,
+        gpa: u64,
+        mode: TranslateMode,
     ) -> Result<(), virt_support_x86emu::emulate::EmuCheckVtlAccessError> {
+        use virt_support_x86emu::emulate::EmuCheckVtlAccessError;
+
+        if self.partition.vtl_mask != 1 && self.is_gpa_mapped(gpa, false) {
+            // Translation (including an initial intercept translation) holds
+            // the target VP's TLB lock until its next resume.
+            let flags = match mode {
+                TranslateMode::Read => hvdef::HvMapGpaFlags::new().with_readable(true),
+                TranslateMode::Write => hvdef::HvMapGpaFlags::new()
+                    .with_readable(true)
+                    .with_writable(true),
+                TranslateMode::Execute => {
+                    if self
+                        .reg_page
+                        .instruction_emulation_hints
+                        .mbec_user_execute_control()
+                    {
+                        hvdef::HvMapGpaFlags::new().with_user_executable(true)
+                    } else {
+                        hvdef::HvMapGpaFlags::new().with_kernel_executable(true)
+                    }
+                }
+            };
+            if let Some((vtl, denied_flags)) =
+                crate::vtl::check_access(self.vcpufd, self.vtl, gpa, flags)
+                    .map_err(|error| EmuCheckVtlAccessError::Failed(Box::new(error)))?
+            {
+                return Err(EmuCheckVtlAccessError::Intercept {
+                    target_vtl: vtl.value(),
+                    denied_flags,
+                });
+            }
+        }
         Ok(())
     }
 
@@ -1228,9 +1532,13 @@ impl EmulatorSupport for MshvEmulationState<'_> {
         gva: u64,
         mode: TranslateMode,
     ) -> Result<EmuTranslateResult, EmuTranslateError> {
-        if self.partition.caps.nested_virt {
+        if self.partition.caps.nested_virt || self.partition.vtl_mask != 1 {
             let mut flags =
                 hvdef::hypercall::TranslateGvaControlFlagsX64::new().with_set_page_table_bits(true);
+            if self.partition.vtl_mask != 1 {
+                flags.set_input_vtl(self.vtl.input());
+                flags.set_tlb_flush_inhibit(true);
+            }
             match mode {
                 TranslateMode::Read => flags.set_validate_read(true),
                 TranslateMode::Write => {
@@ -1277,6 +1585,10 @@ impl EmulatorSupport for MshvEmulationState<'_> {
     }
 
     fn inject_pending_event(&mut self, event_info: hvdef::HvX64PendingEvent) {
+        if let Some(extra) = &mut self.extra_registers {
+            extra.pending_event = Some(event_info);
+            return;
+        }
         self.vcpufd
             .set_hvdef_regs(&[
                 HvRegisterAssoc::from((
@@ -1379,6 +1691,7 @@ impl hv1_hypercall::X64RegisterState for MshvHypercallHandler<'_> {
 
 pub(crate) struct MshvHypercallHandler<'a> {
     pub(crate) partition: &'a MshvPartitionInner,
+    vtl: VtlId,
     pub(crate) reg_page: &'a mut HvX64RegisterPage,
     pub(crate) caller_vp: VpIndex,
     isolated: bool,
@@ -1387,6 +1700,10 @@ pub(crate) struct MshvHypercallHandler<'a> {
 }
 
 impl MshvHypercallHandler<'_> {
+    pub(crate) fn caller_vtl(&self) -> hvdef::HvResult<Vtl> {
+        self.vtl.value().try_into()
+    }
+
     const DISPATCHER: hv1_hypercall::Dispatcher<Self> = hv1_hypercall::dispatcher!(
         Self,
         [
@@ -1395,8 +1712,99 @@ impl MshvHypercallHandler<'_> {
             hv1_hypercall::HvRetargetDeviceInterrupt,
             hv1_hypercall::HvGetVpIndexFromApicId,
             hv1_hypercall::HvX64StartVirtualProcessor,
+            hv1_hypercall::HvEnablePartitionVtl,
         ],
     );
+}
+
+impl hv1_hypercall::EnablePartitionVtl for MshvHypercallHandler<'_> {
+    fn enable_partition_vtl(
+        &mut self,
+        partition_id: u64,
+        target_vtl: Vtl,
+        flags: hvdef::hypercall::EnablePartitionVtlFlags,
+    ) -> hvdef::HvResult<()> {
+        self.enable_partition_vtl_by_id(partition_id, target_vtl.into(), flags)
+    }
+
+    fn enable_partition_vtl_by_id(
+        &mut self,
+        partition_id: u64,
+        target_vtl: u8,
+        flags: hvdef::hypercall::EnablePartitionVtlFlags,
+    ) -> hvdef::HvResult<()> {
+        if partition_id != hvdef::HV_PARTITION_ID_SELF {
+            return Err(hvdef::HvError::InvalidPartitionId);
+        }
+        let vtl = VtlId::try_from(target_vtl).map_err(|_| hvdef::HvError::InvalidParameter)?;
+        if vtl == VtlId::BASE || self.partition.vtl_mask & vtl.mask() == 0 {
+            return Err(hvdef::HvError::AccessDenied);
+        }
+        self.partition.enable_guest_vtl(vtl, flags)
+    }
+}
+
+struct QuiescedVtlUpdate<'a>(&'a MshvPartitionInner);
+
+impl Drop for QuiescedVtlUpdate<'_> {
+    fn drop(&mut self) {
+        self.0
+            .vtl_quiescing
+            .store(false, std::sync::atomic::Ordering::Release);
+        for vp in &self.0.vps {
+            if let Some(waker) = &*vp.waker.read() {
+                waker.wake_by_ref();
+            }
+        }
+    }
+}
+
+impl MshvPartitionInner {
+    fn enable_guest_vtl(
+        &self,
+        vtl: VtlId,
+        flags: hvdef::hypercall::EnablePartitionVtlFlags,
+    ) -> hvdef::HvResult<()> {
+        let _lock = self
+            .vtl_update_lock
+            .try_lock()
+            .ok_or(hvdef::HvError::Timeout)?;
+        self.vtl_quiescing
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _quiesced = QuiescedVtlUpdate(self);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            match self.vmfd.enable_vtl(vtl, flags) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.is_busy() && std::time::Instant::now() < deadline => {
+                    // Retry kicks as well as the ioctl: a signal can arrive
+                    // just before a peer enters MSHV_RUN_VP.
+                    for vp in &self.vps {
+                        if let Some(thread) = *vp.thread.read() {
+                            if thread != Pthread::current() {
+                                thread.signal(libc::SIGRTMIN()).map_err(|error| {
+                                    tracelimit::error_ratelimited!(
+                                        error = &error as &dyn std::error::Error,
+                                        "failed to quiesce VP for VTL enable"
+                                    );
+                                    hvdef::HvError::OperationDenied
+                                })?;
+                            }
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(error) => {
+                    tracelimit::warn_ratelimited!(
+                        ?vtl,
+                        error = &error as &dyn std::error::Error,
+                        "guest VTL enable failed"
+                    );
+                    return Err(error.guest_error());
+                }
+            }
+        }
+    }
 }
 
 impl hv1_hypercall::GetVpIndexFromApicId for MshvHypercallHandler<'_> {
@@ -1514,6 +1922,8 @@ impl hv1_hypercall::RetargetDeviceInterrupt for MshvHypercallHandler<'_> {
 
         self.partition
             .software_devices
+            .get(usize::from(self.vtl.value()))
+            .ok_or(hvdef::HvError::InvalidParameter)?
             .retarget_interrupt(device_id, address, data, &vpci_params)
     }
 }
@@ -1678,6 +2088,21 @@ fn supported_xsave_features() -> hvdef::HvX64PartitionProcessorXsaveFeatures {
 mod tests {
     use super::*;
     use test_with_tracing::test;
+
+    #[test]
+    fn native_vtl_configuration_advertises_required_privileges() {
+        let legacy = nonisolated_synthetic_features(1);
+        assert!(!legacy.access_vsm());
+        assert!(!legacy.start_virtual_processor());
+
+        let guest_vsm = nonisolated_synthetic_features(3);
+        assert!(guest_vsm.access_vsm());
+        assert!(guest_vsm.start_virtual_processor());
+
+        let parent_managed = nonisolated_synthetic_features(0x8001);
+        assert!(!parent_managed.access_vsm());
+        assert!(parent_managed.start_virtual_processor());
+    }
 
     #[test]
     fn can_disable_snp_cpuid_offloads() {

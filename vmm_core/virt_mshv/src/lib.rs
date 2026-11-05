@@ -10,6 +10,8 @@
 #[cfg(guest_arch = "aarch64")]
 mod aarch64;
 #[cfg(guest_arch = "x86_64")]
+pub mod vtl;
+#[cfg(guest_arch = "x86_64")]
 mod x86_64;
 
 #[cfg(guest_arch = "aarch64")]
@@ -58,6 +60,7 @@ use std::sync::Arc;
 use std::sync::Once;
 use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU16;
 use std::sync::atomic::Ordering;
 use std::task::Waker;
 use thiserror::Error;
@@ -112,6 +115,7 @@ impl VcpuFdExt for VcpuFd {
 pub struct LinuxMshv {
     mshv: Mshv,
     snp_disable_cpuid_offload: bool,
+    vtl_mask: u16,
 }
 
 impl LinuxMshv {
@@ -126,6 +130,13 @@ impl LinuxMshv {
         self.snp_disable_cpuid_offload = disabled;
         self
     }
+
+    /// Allows the requested native guest VTLs. The mask must include VTL0;
+    /// the kernel validates all other bits against the hypervisor interface.
+    pub fn with_vtl_mask(mut self, mask: u16) -> Self {
+        self.vtl_mask = mask;
+        self
+    }
 }
 
 impl From<std::fs::File> for LinuxMshv {
@@ -135,6 +146,7 @@ impl From<std::fs::File> for LinuxMshv {
             // TODO: fix mshv_bindings to not need this unsafe code.
             mshv: unsafe { Mshv::new_with_fd_number(file.into_raw_fd()) },
             snp_disable_cpuid_offload: false,
+            vtl_mask: 1,
         }
     }
 }
@@ -143,7 +155,7 @@ impl<'a> MshvProtoPartition<'a> {
     /// Performs the post-init partition setup common to both architectures:
     /// creates VPs, BSP, installs intercepts, sets up the signal handler,
     /// and checks for unsupported VTL2 configuration.
-    fn new(config: ProtoPartitionConfig<'a>, vmfd: VmFd) -> Result<Self, Error> {
+    fn new(config: ProtoPartitionConfig<'a>, vmfd: VmFd, vtl_mask: u16) -> Result<Self, Error> {
         if config.processor_topology.vp_count() > u8::MAX as u32 {
             return Err(ErrorInner::TooManyVps(config.processor_topology.vp_count()).into());
         }
@@ -155,8 +167,10 @@ impl<'a> MshvProtoPartition<'a> {
                 vp_info: vp,
                 thread: RwLock::new(None),
                 needs_yield: NeedsYield::new(),
-                message_queues: MessageQueues::new(),
-                message_queues_pending: AtomicBool::new(false),
+                message_queues: (0..u16::BITS - vtl_mask.leading_zeros())
+                    .map(|_| MessageQueues::new())
+                    .collect(),
+                message_queues_pending: AtomicU16::new(0),
                 waker: RwLock::new(None),
             })
             .collect();
@@ -222,7 +236,7 @@ impl<'a> MshvProtoPartition<'a> {
 
         if let Some(hv_config) = &config.hv_config {
             if hv_config.vtl2.is_some() {
-                return Err(ErrorInner::Vtl2NotSupported.into());
+                return Err(ErrorInner::Vtl2BootNotSupported.into());
             }
         }
 
@@ -233,6 +247,7 @@ impl<'a> MshvProtoPartition<'a> {
             vmfd,
             vps,
             bsp,
+            vtl_mask,
         })
     }
 }
@@ -283,6 +298,7 @@ pub struct MshvProtoPartition<'a> {
     vmfd: VmFd,
     vps: Vec<MshvVpInner>,
     bsp: VcpuFd,
+    vtl_mask: u16,
 }
 
 /// A partition running on the /dev/mshv hypervisor.
@@ -364,13 +380,19 @@ struct MshvPartitionInner {
     caps: virt::PartitionCapabilities,
     synic_ports: virt::synic::SynicPortMap,
     #[cfg(guest_arch = "x86_64")]
-    software_devices: virt::x86::apic_software_device::ApicSoftwareDevices,
+    #[inspect(iter_by_index)]
+    software_devices: Vec<virt::x86::apic_software_device::ApicSoftwareDevices>,
     #[inspect(skip)]
     isolation: MshvIsolationState,
     time_frozen: Mutex<bool>,
     /// Whether the current partition reset scrubbed hypervisor-managed state.
     /// Published before per-VP reset requests are dispatched.
     reset_with_scrub: AtomicBool,
+    vtl_mask: u16,
+    vtl_quiescing: AtomicBool,
+    #[cfg(guest_arch = "x86_64")]
+    #[inspect(skip)]
+    vtl_update_lock: Mutex<()>,
     /// aarch64 GIC MSI controller config, used to decode PCIe MSIs into SPI
     /// assertions via a v2m frame.
     #[cfg(guest_arch = "aarch64")]
@@ -382,10 +404,10 @@ struct MshvVpInner {
     vp_info: vm_topology::processor::TargetVpInfo,
     thread: RwLock<Option<Pthread>>,
     needs_yield: NeedsYield,
-    message_queues: MessageQueues,
+    message_queues: Vec<MessageQueues>,
     /// Set by device threads after enqueuing a message to signal the VP
     /// thread to flush its message queues.
-    message_queues_pending: AtomicBool,
+    message_queues_pending: AtomicU16,
     /// Waker for the VP run loop task. Set by the VP thread, used by device
     /// threads to re-poll the run loop when new messages are enqueued.
     waker: RwLock<Option<Waker>>,
@@ -402,8 +424,10 @@ impl MshvVpInner {
             waker: _,
         } = self;
 
-        message_queues.clear();
-        message_queues_pending.store(false, Ordering::Relaxed);
+        for queues in message_queues {
+            queues.clear();
+        }
+        message_queues_pending.store(0, Ordering::Relaxed);
     }
 }
 
@@ -481,6 +505,10 @@ impl virt::ResetPartition for MshvPartition {
             isolation: _,
             time_frozen,
             reset_with_scrub,
+            vtl_mask: _,
+            vtl_quiescing: _,
+            #[cfg(guest_arch = "x86_64")]
+                vtl_update_lock: _,
             #[cfg(guest_arch = "aarch64")]
                 gic_msi: _,
         } = inner.as_ref();
@@ -535,11 +563,16 @@ impl MshvPartitionInner {
         &self.vps[vp_index.index() as usize]
     }
 
-    fn post_message(&self, vp_index: VpIndex, sint: u8, message: &HvMessage) {
+    fn post_message(&self, vtl: Vtl, vp_index: VpIndex, sint: u8, message: &HvMessage) {
         let vp = self.vp(vp_index);
-        let wake = vp.message_queues.enqueue_message(sint, message);
+        let Some(queues) = vp.message_queues.get(vtl as usize) else {
+            tracelimit::error_ratelimited!(?vtl, "message targets an unsupported VTL");
+            return;
+        };
+        let wake = queues.enqueue_message(sint, message);
+        let mask = 1 << vtl as u8;
         // Signal the VP thread to flush message queues.
-        if wake && !vp.message_queues_pending.swap(true, Ordering::Release) {
+        if wake && vp.message_queues_pending.fetch_or(mask, Ordering::Release) & mask == 0 {
             if let Some(waker) = &*vp.waker.read() {
                 waker.wake_by_ref();
             }
@@ -552,13 +585,19 @@ impl MshvPartitionInner {
     /// interface. This is used instead of the `mshv-ioctls` method because
     /// that method is only available on x86.
     // TODO: upstream an arch-independent version to mshv-ioctls.
-    fn post_message_direct(&self, vp: u32, sint: u8, message: &HvMessage) -> Result<(), MshvError> {
+    fn post_message_direct(
+        &self,
+        vtl: u8,
+        vp: u32,
+        sint: u8,
+        message: &HvMessage,
+    ) -> Result<(), MshvError> {
         use mshv_bindings::mshv_root_hvcall;
 
         let post_message = hvdef::hypercall::PostMessageDirect {
             partition_id: 0,
             vp_index: vp,
-            vtl: Vtl::Vtl0 as u8,
+            vtl,
             padding0: [0; 3],
             sint,
             padding1: [0; 3],
@@ -581,14 +620,14 @@ impl MshvPartitionInner {
     /// interface. This is used instead of the `mshv-ioctls` method because
     /// that method is only available on x86.
     // TODO: upstream an arch-independent version to mshv-ioctls.
-    fn signal_event_direct(&self, vp: u32, sint: u8, flag: u16) -> Result<(), MshvError> {
+    fn signal_event_direct(&self, vtl: u8, vp: u32, sint: u8, flag: u16) -> Result<(), MshvError> {
         use mshv_bindings::mshv_root_hvcall;
         use zerocopy::FromZeros;
 
         let input = hvdef::hypercall::SignalEventDirect {
             target_partition: 0,
             target_vp: vp,
-            target_vtl: 0,
+            target_vtl: vtl,
             target_sint: sint,
             flag_number: flag,
         };
@@ -623,6 +662,8 @@ struct MshvVpRunner<'a> {
     reg_page: Option<*mut hvdef::HvX64RegisterPage>,
     #[cfg(guest_arch = "x86_64")]
     ghcb_page: Option<*mut x86defs::snp::GhcbPage>,
+    #[cfg(guest_arch = "x86_64")]
+    native_registers: Option<Box<vtl::RegisterCache>>,
 }
 
 impl MshvVpRunner<'_> {
@@ -637,6 +678,9 @@ impl MshvVpRunner<'_> {
 
     #[cfg(guest_arch = "x86_64")]
     fn reg_page(&mut self) -> &mut hvdef::HvX64RegisterPage {
+        if let Some(registers) = &mut self.native_registers {
+            return &mut registers.page;
+        }
         let page = self
             .reg_page
             .expect("register page is unavailable for isolated VPs");
@@ -644,6 +688,38 @@ impl MshvVpRunner<'_> {
         // access. The pointer is the kernel's VP register-page mapping and
         // remains valid for the processor borrow.
         unsafe { &mut *page }
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    fn emulation_registers(
+        &mut self,
+    ) -> (
+        &mut hvdef::HvX64RegisterPage,
+        Option<&mut vtl::ExtraRegisters>,
+    ) {
+        if let Some(registers) = &mut self.native_registers {
+            return (&mut registers.page, Some(&mut registers.extra));
+        }
+        let page = self
+            .reg_page
+            .expect("register page is unavailable for isolated VPs");
+        // SAFETY: Same stopped-VP mapping and exclusive borrow as reg_page().
+        (unsafe { &mut *page }, None)
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    fn flush_native_registers(&mut self, vp_index: VpIndex) -> Result<(), KernelError> {
+        if let Some(registers) = &mut self.native_registers {
+            registers.flush(self.vcpufd, vp_index.index())?;
+        }
+        Ok(())
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    fn active_vtl(&self) -> vtl::VtlId {
+        self.native_registers
+            .as_ref()
+            .map_or(vtl::VtlId::BASE, |registers| registers.vtl)
     }
 
     #[cfg(guest_arch = "x86_64")]
@@ -668,59 +744,78 @@ pub struct MshvProcessor<'a> {
     /// The deliverability notification state currently registered with the
     /// hypervisor.
     #[inspect(skip)]
-    deliverability_notifications: HvDeliverabilityNotificationsRegister,
+    deliverability_notifications: Vec<HvDeliverabilityNotificationsRegister>,
 }
 
 impl MshvProcessor<'_> {
     /// Posts any queued messages for the given sints, and requests
     /// deliverability notifications for any sints that still have pending
     /// messages.
-    fn flush_messages(&mut self, deliverable_sints: u16) {
-        let nonempty_sints =
-            self.inner
-                .message_queues
-                .post_pending_messages(deliverable_sints, |sint, message| {
-                    match self
-                        .partition
-                        .post_message_direct(self.vpindex.index(), sint, message)
-                    {
-                        Ok(()) => {
-                            tracing::trace!(sint, "sint message posted successfully");
-                            Ok(())
-                        }
-                        Err(e) => {
-                            tracelimit::warn_ratelimited!(
-                                error = &e as &dyn std::error::Error,
-                                "dropping sint message"
-                            );
-                            Err(HvError::ObjectInUse)
-                        }
-                    }
-                });
+    fn flush_messages(&mut self, vtl: u8, deliverable_sints: u16) -> Result<(), KernelError> {
+        let nonempty_sints = self.inner.message_queues[usize::from(vtl)].post_pending_messages(
+            deliverable_sints,
+            |sint, message| match self.partition.post_message_direct(
+                vtl,
+                self.vpindex.index(),
+                sint,
+                message,
+            ) {
+                Ok(()) => {
+                    tracing::trace!(sint, "sint message posted successfully");
+                    Ok(())
+                }
+                Err(e) => {
+                    tracelimit::warn_ratelimited!(
+                        error = &e as &dyn std::error::Error,
+                        "dropping sint message"
+                    );
+                    Err(HvError::ObjectInUse)
+                }
+            },
+        );
 
-        if self.deliverability_notifications.sints() != nonempty_sints {
-            let notifications = self.deliverability_notifications.with_sints(nonempty_sints);
+        let current = &mut self.deliverability_notifications[usize::from(vtl)];
+        if current.sints() != nonempty_sints {
+            let notifications = current.with_sints(nonempty_sints);
             tracing::trace!(?notifications, "setting deliverability notifications");
-            self.partition
-                .vmfd
-                .register_deliverabilty_notifications(
+            #[cfg(guest_arch = "x86_64")]
+            if self.partition.vtl_mask != 1 {
+                vtl::set_registers(
+                    self.runner.vcpufd,
                     self.vpindex.index(),
-                    u64::from(notifications),
-                )
-                .expect("requesting deliverability is not a fallible operation");
-            self.deliverability_notifications = notifications;
+                    vtl::VtlId::try_from(vtl).map_err(|error| {
+                        KernelError::Kernel(io::Error::new(io::ErrorKind::InvalidInput, error))
+                    })?,
+                    &[HvRegisterAssoc::from((
+                        hvdef::HvX64RegisterName::DeliverabilityNotifications,
+                        u64::from(notifications),
+                    ))],
+                )?;
+                *current = notifications;
+                return Ok(());
+            }
+            self.partition.vmfd.register_deliverabilty_notifications(
+                self.vpindex.index(),
+                u64::from(notifications),
+            )?;
+            *current = notifications;
         }
+        Ok(())
     }
 
     /// Handles a synic sint deliverable exit. The deliverable sints bitmap
     /// is architecture-specific (different message types for x86_64 and
     /// aarch64), so the caller extracts it and passes it here.
-    fn handle_sint_deliverable(&mut self, deliverable_sints: u16) {
+    fn handle_sint_deliverable(
+        &mut self,
+        vtl: u8,
+        deliverable_sints: u16,
+    ) -> Result<(), KernelError> {
         // Clear the delivered sints from both the current and next state.
-        self.deliverability_notifications
-            .set_sints(self.deliverability_notifications.sints() & !deliverable_sints);
+        let notifications = &mut self.deliverability_notifications[usize::from(vtl)];
+        notifications.set_sints(notifications.sints() & !deliverable_sints);
 
-        self.flush_messages(deliverable_sints);
+        self.flush_messages(vtl, deliverable_sints)
     }
 
     fn reset_local_state(&mut self) {
@@ -735,18 +830,26 @@ impl MshvProcessor<'_> {
                         reg_page: _,
                     #[cfg(guest_arch = "x86_64")]
                         ghcb_page: _,
+                    #[cfg(guest_arch = "x86_64")]
+                        native_registers: _,
                 },
             deliverability_notifications,
         } = self;
 
         inner.reset();
-        *deliverability_notifications = HvDeliverabilityNotificationsRegister::new();
+        deliverability_notifications.fill(HvDeliverabilityNotificationsRegister::new());
     }
 }
 
 impl virt::Processor for MshvProcessor<'_> {
+    #[cfg(guest_arch = "aarch64")]
     type StateAccess<'a>
         = &'a mut Self
+    where
+        Self: 'a;
+    #[cfg(guest_arch = "x86_64")]
+    type StateAccess<'a>
+        = arch::MshvVpStateAccess<'a>
     where
         Self: 'a;
 
@@ -754,7 +857,7 @@ impl virt::Processor for MshvProcessor<'_> {
         &mut self,
         _vtl: Vtl,
         _state: Option<&virt::x86::DebugState>,
-    ) -> Result<(), <&mut Self as virt::vp::AccessVpState>::Error> {
+    ) -> Result<(), Error> {
         Err(ErrorInner::NotSupported.into())
     }
 
@@ -770,10 +873,12 @@ impl virt::Processor for MshvProcessor<'_> {
 
         // Ensure any messages present from a state restore are flushed on
         // the first loop iteration.
-        if vpinner.message_queues.pending_sints() != 0 {
-            vpinner
-                .message_queues_pending
-                .store(true, Ordering::Relaxed);
+        for (vtl, queues) in vpinner.message_queues.iter().enumerate() {
+            if queues.pending_sints() != 0 {
+                vpinner
+                    .message_queues_pending
+                    .fetch_or(1 << vtl, Ordering::Relaxed);
+            }
         }
 
         let mut last_waker: Option<Waker> = None;
@@ -788,31 +893,50 @@ impl virt::Processor for MshvProcessor<'_> {
                     last_waker = Some(cx.waker().clone());
                     *vpinner.waker.write() = last_waker.clone();
                 }
-                std::task::Poll::Ready(())
+                if self.partition.vtl_quiescing.load(Ordering::Acquire) {
+                    std::task::Poll::Pending
+                } else {
+                    std::task::Poll::Ready(())
+                }
             })
             .await;
 
             // Flush any messages enqueued by device threads.
-            if vpinner.message_queues_pending.load(Ordering::Relaxed) {
-                vpinner
-                    .message_queues_pending
-                    .store(false, Ordering::SeqCst);
-                let pending_sints = vpinner.message_queues.pending_sints();
-                if pending_sints != 0 {
-                    self.flush_messages(pending_sints);
+            let pending = vpinner.message_queues_pending.swap(0, Ordering::SeqCst);
+            for (vtl, queues) in vpinner.message_queues.iter().enumerate() {
+                if pending & (1 << vtl) != 0 {
+                    let pending_sints = queues.pending_sints();
+                    if pending_sints != 0 {
+                        self.flush_messages(vtl as u8, pending_sints)
+                            .map_err(|error| dev.fatal_error(Box::new(error)))?;
+                    }
                 }
             }
+
+            #[cfg(guest_arch = "x86_64")]
+            self.runner
+                .flush_native_registers(self.vpindex)
+                .map_err(|error| dev.fatal_error(Box::new(error)))?;
 
             match self.runner.run() {
                 Ok(exit) => {
                     self.handle_exit(&exit, dev).await?;
+                    #[cfg(guest_arch = "x86_64")]
+                    self.runner
+                        .flush_native_registers(self.vpindex)
+                        .map_err(|error| dev.fatal_error(Box::new(error)))?;
                 }
                 Err(e) => match e.errno() {
                     libc::EAGAIN | libc::EINTR => {}
-                    _ => tracing::error!(
-                        error = &e as &dyn std::error::Error,
-                        "vcpufd.run returned error"
-                    ),
+                    _ => {
+                        if self.partition.vtl_mask != 1 {
+                            return Err(dev.fatal_error(Box::new(KernelError::from(e))));
+                        }
+                        tracing::error!(
+                            error = &e as &dyn std::error::Error,
+                            "vcpufd.run returned error"
+                        );
+                    }
                 },
             }
         }
@@ -821,8 +945,36 @@ impl virt::Processor for MshvProcessor<'_> {
     fn flush_async_requests(&mut self) {}
 
     fn access_state(&mut self, vtl: Vtl) -> Self::StateAccess<'_> {
-        assert_eq!(vtl, Vtl::Vtl0);
-        self
+        #[cfg(guest_arch = "x86_64")]
+        {
+            arch::MshvVpStateAccess::new(self, vtl.into())
+        }
+        #[cfg(guest_arch = "aarch64")]
+        {
+            assert_eq!(vtl, Vtl::Vtl0);
+            self
+        }
+    }
+
+    fn vtl_inspectable(&self, vtl: Vtl) -> bool {
+        if vtl == Vtl::Vtl0 {
+            return true;
+        }
+        #[cfg(guest_arch = "x86_64")]
+        if self.partition.vtl_mask & (1 << vtl as u8) != 0 {
+            use crate::vtl::VpVtlExt;
+            match self.runner.vcpufd.vtl_state() {
+                Ok(state) => return state.enabled_vtls & (1 << vtl as u8) != 0,
+                Err(error) => {
+                    tracelimit::warn_ratelimited!(
+                        ?vtl,
+                        error = &error as &dyn std::error::Error,
+                        "failed to query inspectable VTLs"
+                    );
+                }
+            }
+        }
+        false
     }
 
     fn reset(&mut self) -> Result<(), impl std::error::Error + Send + Sync + 'static> {
@@ -850,9 +1002,12 @@ impl virt::Processor for MshvProcessor<'_> {
 
 impl hv1_hypercall::PostMessage for arch::MshvHypercallHandler<'_> {
     fn post_message(&mut self, connection_id: u32, message: &[u8]) -> hvdef::HvResult<()> {
-        self.partition
-            .synic_ports
-            .handle_post_message(Vtl::Vtl0, connection_id, false, message)
+        self.partition.synic_ports.handle_post_message(
+            self.caller_vtl()?,
+            connection_id,
+            false,
+            message,
+        )
     }
 }
 
@@ -860,7 +1015,7 @@ impl hv1_hypercall::SignalEvent for arch::MshvHypercallHandler<'_> {
     fn signal_event(&mut self, connection_id: u32, flag: u16) -> hvdef::HvResult<()> {
         self.partition
             .synic_ports
-            .handle_signal_event(Vtl::Vtl0, connection_id, flag)
+            .handle_signal_event(self.caller_vtl()?, connection_id, flag)
     }
 }
 
@@ -892,8 +1047,17 @@ enum ErrorInner {
     #[cfg(guest_arch = "x86_64")]
     #[error(transparent)]
     Snp(#[from] arch::SnpError),
-    #[error("vtl2 not supported")]
-    Vtl2NotSupported,
+    #[cfg(guest_arch = "x86_64")]
+    #[error(transparent)]
+    Vtl(#[from] vtl::VtlError),
+    #[cfg(guest_arch = "x86_64")]
+    #[error("native VTL save/restore is not supported")]
+    VtlStateSaveRestoreUnsupported,
+    #[cfg(guest_arch = "x86_64")]
+    #[error("failed to commit native VTL registers before state access")]
+    VtlStateFlush(#[source] Arc<KernelError>),
+    #[error("OpenHCL/VTL2 boot is not supported by MSHV; native VTL management is separate")]
+    Vtl2BootNotSupported,
     #[error("isolation not supported")]
     IsolationNotSupported,
     #[cfg(guest_arch = "x86_64")]
@@ -1065,11 +1229,21 @@ fn common_synthetic_features() -> hvdef::HvPartitionSyntheticProcessorFeatures {
 }
 
 impl PartitionAccessState for MshvPartition {
+    #[cfg(guest_arch = "aarch64")]
     type StateAccess<'a> = &'a MshvPartition;
+    #[cfg(guest_arch = "x86_64")]
+    type StateAccess<'a> = arch::MshvVmStateAccess<'a>;
 
     fn access_state(&self, vtl: Vtl) -> Self::StateAccess<'_> {
-        assert_eq!(vtl, Vtl::Vtl0);
-        self
+        #[cfg(guest_arch = "x86_64")]
+        {
+            arch::MshvVmStateAccess::new(self, vtl.into())
+        }
+        #[cfg(guest_arch = "aarch64")]
+        {
+            assert_eq!(vtl, Vtl::Vtl0);
+            self
+        }
     }
 }
 
@@ -1343,13 +1517,18 @@ impl virt::synic::Synic for MshvPartitionInner {
         &self.synic_ports
     }
 
-    fn post_message(&self, _vtl: Vtl, vp: VpIndex, sint: u8, typ: u32, payload: &[u8]) {
-        self.post_message(vp, sint, &HvMessage::new(HvMessageType(typ), 0, payload));
+    fn post_message(&self, vtl: Vtl, vp: VpIndex, sint: u8, typ: u32, payload: &[u8]) {
+        self.post_message(
+            vtl,
+            vp,
+            sint,
+            &HvMessage::new(HvMessageType(typ), 0, payload),
+        );
     }
 
     fn new_guest_event_port(
         self: Arc<Self>,
-        _vtl: Vtl,
+        vtl: Vtl,
         vp: u32,
         sint: u8,
         flag: u16,
@@ -1357,6 +1536,7 @@ impl virt::synic::Synic for MshvPartitionInner {
         Box::new(MshvGuestEventPort {
             partition: Arc::downgrade(&self),
             params: Arc::new(Mutex::new(MshvEventPortParams {
+                vtl: vtl.into(),
                 vp: VpIndex::new(vp),
                 sint,
                 flag,
@@ -1378,6 +1558,7 @@ struct MshvGuestEventPort {
 
 #[derive(Debug, Copy, Clone)]
 struct MshvEventPortParams {
+    vtl: u8,
     vp: VpIndex,
     sint: u8,
     flag: u16,
@@ -1388,10 +1569,15 @@ impl GuestEventPort for MshvGuestEventPort {
         let partition = self.partition.clone();
         let params = self.params.clone();
         Interrupt::from_fn(move || {
-            let MshvEventPortParams { vp, sint, flag } = *params.lock();
+            let MshvEventPortParams {
+                vtl,
+                vp,
+                sint,
+                flag,
+            } = *params.lock();
             if let Some(partition) = partition.upgrade() {
                 match partition
-                    .signal_event_direct(vp.index(), sint, flag)
+                    .signal_event_direct(vtl, vp.index(), sint, flag)
                     .map_err(KernelError::from)
                 {
                     Ok(()) => {}

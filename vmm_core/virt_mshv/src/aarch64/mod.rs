@@ -68,6 +68,9 @@ impl virt::Hypervisor for LinuxMshv {
         &mut self,
         config: ProtoPartitionConfig<'a>,
     ) -> Result<MshvProtoPartition<'a>, Self::Error> {
+        if self.vtl_mask != 1 {
+            return Err(ErrorInner::NotSupported.into());
+        }
         if self.snp_disable_cpuid_offload {
             return Err(ErrorInner::IsolationNotSupported.into());
         }
@@ -159,7 +162,7 @@ impl virt::Hypervisor for LinuxMshv {
         vmfd.set_partition_property(HvPartitionPropertyCode::TimeFreeze.0, 1)
             .map_err(|e| ErrorInner::SetPartitionProperty(e.into()))?;
 
-        MshvProtoPartition::new(config, vmfd)
+        MshvProtoPartition::new(config, vmfd, 1)
     }
 }
 
@@ -210,6 +213,8 @@ impl ProtoPartition for MshvProtoPartition<'_> {
             isolation: MshvIsolationState::None,
             time_frozen: true.into(),
             reset_with_scrub: false.into(),
+            vtl_mask: self.vtl_mask,
+            vtl_quiescing: false.into(),
             gic_msi: self.config.processor_topology.gic_msi(),
             gsi_states: parking_lot::Mutex::new(Box::new(
                 [crate::irqfd::GsiState::Unallocated; crate::irqfd::NUM_GSIS],
@@ -419,7 +424,7 @@ impl virt::BindProcessor for MshvProcessorBinder {
             inner,
             vpindex: self.vpindex,
             runner,
-            deliverability_notifications: HvDeliverabilityNotificationsRegister::new(),
+            deliverability_notifications: vec![HvDeliverabilityNotificationsRegister::new()],
         };
         this.finish_reset()?;
         Ok(this)
@@ -640,7 +645,8 @@ impl MshvProcessor<'_> {
             }
             HvMessageType::HvMessageTypeSynicSintDeliverable => {
                 let info = exit.as_message::<hvdef::HvArm64SynicSintDeliverableMessage>();
-                self.handle_sint_deliverable(info.deliverable_sints);
+                self.handle_sint_deliverable(0, info.deliverable_sints)
+                    .map_err(|error| dev.fatal_error(Box::new(error)))?;
             }
             HvMessageType::HvMessageTypeHypercallIntercept => {
                 tracing::trace!("HYPERCALL_INTERCEPT");
@@ -719,6 +725,12 @@ pub(crate) struct MshvHypercallHandler<'a> {
     x: [u64; 18],
     pc: u64,
     dirty: bool,
+}
+
+impl MshvHypercallHandler<'_> {
+    pub(crate) fn caller_vtl(&self) -> hvdef::HvResult<Vtl> {
+        Ok(Vtl::Vtl0)
+    }
 }
 
 impl MshvHypercallHandler<'_> {
