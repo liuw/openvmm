@@ -774,3 +774,66 @@ impl<H> Dispatcher<H> {
         dispatcher.complete(result);
     }
 }
+
+#[cfg(test)]
+mod enable_vtl_tests {
+    use super::*;
+    use crate::EnablePartitionVtl;
+    use crate::HvEnablePartitionVtl;
+    use test_with_tracing::test;
+    use zerocopy::FromZeros;
+
+    #[derive(Default)]
+    struct NativeHandler {
+        target: Option<u8>,
+    }
+
+    impl EnablePartitionVtl for NativeHandler {
+        fn enable_partition_vtl(
+            &mut self,
+            _partition: u64,
+            _vtl: hvdef::Vtl,
+            _flags: hvdef::hypercall::EnablePartitionVtlFlags,
+        ) -> HvResult<()> {
+            panic!("native VTL request was narrowed to the named VTL enum")
+        }
+
+        fn enable_partition_vtl_by_id(
+            &mut self,
+            _partition: u64,
+            vtl: u8,
+            _flags: hvdef::hypercall::EnablePartitionVtlFlags,
+        ) -> HvResult<()> {
+            self.target = Some(vtl);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn native_enable_preserves_id_and_rejects_reserved_input() {
+        let mut handler = NativeHandler::default();
+        let mut input = hvdef::hypercall::EnablePartitionVtl::new_zeroed();
+        input.partition_id = hvdef::HV_PARTITION_ID_SELF;
+        input.target_vtl = 12;
+        for reserved in [0, 1] {
+            input.reserved_z1 = reserved;
+            handler.target = None;
+            let result = <NativeHandler as HypercallDispatch<HvEnablePartitionVtl>>::dispatch(
+                &mut handler,
+                HypercallParameters {
+                    control: Control::new(),
+                    input: input.as_bytes(),
+                    output: &mut [],
+                },
+            )
+            .result();
+            if reserved == 0 {
+                assert_eq!(result, Ok(()));
+                assert_eq!(handler.target, Some(12));
+            } else {
+                assert_eq!(result, Err(HvError::InvalidParameter));
+                assert_eq!(handler.target, None);
+            }
+        }
+    }
+}

@@ -315,7 +315,8 @@ pub struct HvPartitionSyntheticProcessorFeatures {
     _reserved_z13: bool,
     _reserved_z14: bool,
     pub enable_extended_gva_ranges_for_flush_virtual_address_list: bool,
-    _reserved_z16: bool,
+    /// EXO guest VSM privilege; requires VTL1 support at partition creation.
+    pub access_vsm: bool,
     _reserved_z17: bool,
     pub fast_hypercall_output: bool,
     _reserved_z19: bool,

@@ -753,6 +753,21 @@ pub trait EnablePartitionVtl {
         target_vtl: Vtl,
         flags: defs::EnablePartitionVtlFlags,
     ) -> HvResult<()>;
+
+    /// Enables an ABI VTL identifier. Native backends can override this to
+    /// support IDs beyond the VTLs named by the existing software backends.
+    fn enable_partition_vtl_by_id(
+        &mut self,
+        partition_id: u64,
+        target_vtl: u8,
+        flags: defs::EnablePartitionVtlFlags,
+    ) -> HvResult<()> {
+        self.enable_partition_vtl(
+            partition_id,
+            Vtl::try_from(target_vtl).map_err(|_| HvError::AccessDenied)?,
+            flags,
+        )
+    }
 }
 
 /// Defines the `HvEnablePartitionVtl` hypercall.
@@ -762,11 +777,10 @@ pub type HvEnablePartitionVtl =
 impl<T: EnablePartitionVtl> HypercallDispatch<HvEnablePartitionVtl> for T {
     fn dispatch(&mut self, params: HypercallParameters<'_>) -> HypercallOutput {
         HvEnablePartitionVtl::run(params, |input| {
-            self.enable_partition_vtl(
-                input.partition_id,
-                Vtl::try_from(input.target_vtl).map_err(|_| HvError::AccessDenied)?,
-                input.flags,
-            )
+            if input.reserved_z0 != 0 || input.reserved_z1 != 0 || input.flags.reserved() != 0 {
+                return Err(HvError::InvalidParameter);
+            }
+            self.enable_partition_vtl_by_id(input.partition_id, input.target_vtl, input.flags)
         })
     }
 }
