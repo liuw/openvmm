@@ -195,10 +195,10 @@ const _: () = {
     assert!(std::mem::offset_of!(mshv_bindings::mshv_get_set_vp_state, rsvd) == 1);
 };
 
-fn ioctl<T>(fd: &impl AsRawFd, request: libc::c_ulong, args: &mut T) -> io::Result<()> {
+fn ioctl<T>(fd: &impl AsRawFd, request: libc::Ioctl, args: &mut T) -> io::Result<()> {
     // SAFETY: Each private caller pairs a fixed-layout, initialized argument
     // with its ioctl number. Embedded buffers remain borrowed across the call.
-    let result = unsafe { libc::ioctl(fd.as_raw_fd(), request as _, std::ptr::from_mut(args)) };
+    let result = unsafe { libc::ioctl(fd.as_raw_fd(), request, std::ptr::from_mut(args)) };
     if result < 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -358,7 +358,7 @@ pub trait VpVtlExt {
 
 fn vp_context_ioctl(
     fd: &VcpuFd,
-    request: libc::c_ulong,
+    request: libc::Ioctl,
     vtl: VtlId,
     context: &InitialVpContextX64,
 ) -> Result<(), VtlError> {
