@@ -57,8 +57,10 @@ mod linux {
     }
 
     fn save_output(directory: &Path, name: &str, output: &Output) -> anyhow::Result<()> {
-        std::fs::write(directory.join(format!("{name}.json")), &output.stdout)?;
-        std::fs::write(directory.join(format!("{name}-stderr.txt")), &output.stderr)?;
+        std::fs::write(directory.join(format!("{name}.json")), &output.stdout)
+            .with_context(|| format!("saving {name} stdout"))?;
+        std::fs::write(directory.join(format!("{name}-stderr.txt")), &output.stderr)
+            .with_context(|| format!("saving {name} stderr"))?;
         anyhow::ensure!(
             output.status.success(),
             "{name} failed: {}; see {name}-stderr.txt and the launcher stderr log",
@@ -191,8 +193,11 @@ mod linux {
                 save_output(&output_dir, "provisioning", &provisioned)?;
                 let _: serde_json::Value = serde_json::from_slice(&provisioned.stdout)
                     .context("invalid provisioning report")?;
-                std::fs::write(output_dir.join("ready.pending"), &provisioned.stdout)?;
-                std::fs::rename(output_dir.join("ready.pending"), output_dir.join("ready.json"))?;
+                std::fs::write(output_dir.join("ready.json"), &provisioned.stdout)
+                    .context("writing the Windows readiness report")?;
+                // The 9p share does not support rename. Publish only after closing the report.
+                std::fs::write(output_dir.join("ready"), b"")
+                    .context("publishing the Windows readiness marker")?;
                 println!("WINDOWS_VBS_RDP_READY");
 
                 let deadline = Instant::now() + Duration::from_secs(3 * 60 * 60);

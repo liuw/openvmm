@@ -19,7 +19,7 @@ case "$name" in
     *) printf 'Invalid current-run metadata.\n' >&2; exit 1 ;;
 esac
 windows="$root/runtime/$name/windows"
-if test ! -f "$windows/ready.json"; then
+if test ! -f "$windows/ready"; then
     printf 'Windows is not ready yet. Use Ctrl-C in the start terminal to cancel boot.\n' >&2
     exit 1
 fi
