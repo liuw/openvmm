@@ -802,10 +802,20 @@ async fn reboot_into_guest_vsm<T: PetriVmmBackend>(
     let (mut vm, agent) = config.run().await?;
     let shell = agent.windows_shell();
 
-    // VBS should be off by default
-    let output = cmd!(shell, "systeminfo").output().await?;
-    let output_str = String::from_utf8_lossy(&output.stdout);
-    assert!(!output_str.contains("Virtualization-based security: Status: Running"));
+    const VERIFY_VBS: &str = include_str!("verify_windows_vbs.ps1");
+    let baseline = format!(
+        "& {{\n{VERIFY_VBS}\n}} -ExpectedStatus 0 -RequireSecureBoot:$false -RunStress:$false"
+    );
+    let output = agent
+        .command("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &baseline])
+        .output()
+        .await?;
+    anyhow::ensure!(
+        output.status.success(),
+        "VBS is not disabled at baseline:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     // Enable VBS
     cmd!(shell, "reg")
@@ -857,16 +867,15 @@ async fn reboot_into_guest_vsm<T: PetriVmmBackend>(
     let agent = vm.wait_for_reset().await?;
     let shell = agent.windows_shell();
 
-    // Verify VBS is running
-    let output = cmd!(shell, "systeminfo").output().await?;
+    let validation = format!("& {{\n{VERIFY_VBS}\n}} -RequireSecureBoot:$false");
+    let output = agent
+        .command("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &validation])
+        .output()
+        .await?;
     let output_str = String::from_utf8_lossy(&output.stdout);
-    let services_running = output_str
-        .split_once("Services Running:")
-        .map_or("", |(_, rest)| rest);
-    if !output_str.contains("Virtualization-based security: Status: Running")
-        || !services_running.contains("Credential Guard")
-        || !services_running.contains("Hypervisor enforced Code Integrity")
-    {
+    if !output.status.success() {
+        let _ = cmd!(shell, "systeminfo").ignore_status().run().await;
         let _ = cmd!(shell, "bcdedit.exe")
             .args(["/enum", "{current}"])
             .ignore_status()
@@ -913,8 +922,12 @@ async fn reboot_into_guest_vsm<T: PetriVmmBackend>(
             .ignore_status()
             .run()
             .await;
-        anyhow::bail!("guest VSM did not start after reboot. systeminfo:\n{output_str}");
+        anyhow::bail!(
+            "Windows VBS validation failed:\n{output_str}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
+    tracing::info!(report = %output_str, "Windows VBS and workload verified");
 
     agent.power_off().await?;
     vm.wait_for_clean_teardown().await?;
