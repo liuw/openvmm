@@ -6,7 +6,6 @@
 use anyhow::Context as _;
 use guestmem::GuestMemory;
 use pal_async::DefaultDriver;
-use virt::BindProcessor;
 use virt::Hypervisor;
 use virt::Partition;
 use virt::ProtoPartition as _;
@@ -48,7 +47,10 @@ impl Fixture {
         &'a self,
         hv: &'a mut H,
         hv1: bool,
-    ) -> anyhow::Result<(H::Partition, impl BindProcessor)>
+    ) -> anyhow::Result<(
+        H::Partition,
+        <H::ProtoPartition<'a> as virt::ProtoPartition>::ProcessorBinder,
+    )>
     where
         H::Partition: Partition,
     {

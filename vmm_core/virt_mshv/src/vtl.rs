@@ -5,8 +5,9 @@
 //!
 //! IDs are bounded by the wire format, not by today's hypervisor VTL count.
 //! The kernel validates the requested creation mask against its hypervisor ABI.
-//! Management requires stopped VPs; switching selects the next runnable VTL,
-//! and is not an implementation of a guest VTL call or return.
+//! Management requires stopped VPs. Switching queues a selection for the next
+//! root-scheduler run, after the old exit and register-page updates are consumed.
+//! It is not an implementation of a guest VTL call or return.
 
 use crate::KernelError;
 use hvdef::HvError;
@@ -260,7 +261,7 @@ struct VpVtl {
     reserved: [u8; 7],
 }
 
-/// Refreshed VP VTL sets and the shared register page's last represented VTL.
+/// Refreshed VP VTL sets, the shared page's VTL, and the queued next-run selection.
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct VpVtlState {
@@ -269,7 +270,8 @@ pub struct VpVtlState {
     /// The hypervisor's current runnable set, not a promise of next execution.
     pub runnable_vtls: u16,
     register_page_vtl: u8,
-    reserved: [u8; 3],
+    pending_vtl: u8,
+    reserved: [u8; 2],
 }
 
 impl VpVtlState {
@@ -280,6 +282,17 @@ impl VpVtlState {
             Ok(None)
         } else {
             self.register_page_vtl.try_into().map(Some)
+        }
+    }
+
+    /// Returns the queued VTL, or `None` after application or cancellation.
+    ///
+    /// A successful switch request does not immediately change `runnable_vtls`.
+    pub fn pending_vtl(&self) -> Result<Option<VtlId>, VtlError> {
+        if self.pending_vtl == 0xff {
+            Ok(None)
+        } else {
+            self.pending_vtl.try_into().map(Some)
         }
     }
 }
@@ -455,7 +468,10 @@ pub trait VpVtlExt {
     fn start_vtl(&self, vtl: VtlId, context: &InitialVpContextX64) -> Result<(), VtlError>;
     /// Discards this VP's VTL context without disabling the partition VTL.
     fn disable_vtl(&self, vtl: VtlId) -> Result<(), VtlError>;
-    /// Selects the next-resume runnable set; does not emulate guest VTL return.
+    /// Queues a VTL for the next root-scheduler run without consuming an exit.
+    ///
+    /// Replaces any earlier request. Disabling the queued VTL cancels it.
+    /// Does not emulate guest VTL return or immediately change the runnable set.
     fn switch_vtl(&self, vtl: VtlId) -> Result<(), VtlError>;
 }
 
