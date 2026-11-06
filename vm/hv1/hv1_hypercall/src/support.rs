@@ -786,6 +786,7 @@ mod enable_vtl_tests {
     #[derive(Default)]
     struct NativeHandler {
         target: Option<u8>,
+        protection_pages: Vec<u64>,
     }
 
     impl EnablePartitionVtl for NativeHandler {
@@ -806,6 +807,133 @@ mod enable_vtl_tests {
         ) -> HvResult<()> {
             self.target = Some(vtl);
             Ok(())
+        }
+    }
+
+    impl crate::SetVpRegisters for NativeHandler {
+        fn set_vp_registers(
+            &mut self,
+            _partition: u64,
+            _vp: u32,
+            _vtl: Option<hvdef::Vtl>,
+            _registers: &[hvdef::hypercall::HvRegisterAssoc],
+        ) -> HvRepResult {
+            panic!("native register request was narrowed to the named VTL enum")
+        }
+
+        fn set_vp_registers_raw(
+            &mut self,
+            _partition: u64,
+            _vp: u32,
+            vtl: hvdef::hypercall::HvInputVtl,
+            registers: &[hvdef::hypercall::HvRegisterAssoc],
+        ) -> HvRepResult {
+            assert_eq!(registers.len(), 1);
+            self.target = vtl.use_target_vtl().then_some(vtl.target_vtl_value());
+            Ok(())
+        }
+    }
+
+    impl crate::ModifyVtlProtectionMask for NativeHandler {
+        fn modify_vtl_protection_mask(
+            &mut self,
+            _partition: u64,
+            _flags: hvdef::HvMapGpaFlags,
+            _vtl: Option<hvdef::Vtl>,
+            _pages: &[u64],
+        ) -> HvRepResult {
+            panic!("native protection request was narrowed to the named VTL enum")
+        }
+
+        fn modify_vtl_protection_mask_raw(
+            &mut self,
+            _partition: u64,
+            _flags: hvdef::HvMapGpaFlags,
+            vtl: hvdef::hypercall::HvInputVtl,
+            pages: &[u64],
+        ) -> HvRepResult {
+            self.target = vtl.use_target_vtl().then_some(vtl.target_vtl_value());
+            self.protection_pages = pages.to_vec();
+            Err((HvError::Timeout, 0))
+        }
+    }
+
+    #[test]
+    fn native_protection_preserves_id_and_retry_progress() {
+        let mut handler = NativeHandler::default();
+        for (reserved_vtl, reserved_header) in [(0, 0), (1, 0), (0, 1)] {
+            let header = hvdef::hypercall::ModifyVtlProtectionMask {
+                partition_id: hvdef::HV_PARTITION_ID_SELF,
+                map_flags: hvdef::HvMapGpaFlags::new(),
+                target_vtl: hvdef::hypercall::HvInputVtl::new()
+                    .with_use_target_vtl(true)
+                    .with_target_vtl_value(12)
+                    .with_reserved(reserved_vtl),
+                reserved: [reserved_header, 0, 0],
+            };
+            let pages = [0x11u64, 0x22, 0x33];
+            let mut input = header.as_bytes().to_vec();
+            input.extend_from_slice(pages.as_bytes());
+            handler.target = None;
+            handler.protection_pages.clear();
+            let result =
+                <NativeHandler as HypercallDispatch<crate::HvModifyVtlProtectionMask>>::dispatch(
+                    &mut handler,
+                    HypercallParameters {
+                        control: Control::new().with_rep_count(3).with_rep_start(1),
+                        input: &input,
+                        output: &mut [],
+                    },
+                );
+            assert_eq!(result.elements_processed(), 1);
+            if reserved_vtl == 0 && reserved_header == 0 {
+                assert_eq!(result.result(), Err(HvError::Timeout));
+                assert_eq!(handler.target, Some(12));
+                assert_eq!(handler.protection_pages, pages[1..]);
+            } else {
+                assert_eq!(result.result(), Err(HvError::InvalidParameter));
+                assert_eq!(handler.target, None);
+                assert!(handler.protection_pages.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn native_registers_preserve_id_and_reject_reserved_input() {
+        let mut handler = NativeHandler::default();
+        for (reserved_vtl, reserved_header) in [(0, 0), (1, 0), (0, 1)] {
+            let header = hvdef::hypercall::GetSetVpRegisters {
+                partition_id: hvdef::HV_PARTITION_ID_SELF,
+                vp_index: hvdef::HV_VP_INDEX_SELF,
+                target_vtl: hvdef::hypercall::HvInputVtl::new()
+                    .with_use_target_vtl(true)
+                    .with_target_vtl_value(12)
+                    .with_reserved(reserved_vtl),
+                rsvd: [reserved_header, 0, 0],
+            };
+            let register = hvdef::hypercall::HvRegisterAssoc::from((
+                hvdef::HvX64RegisterName::VsmPartitionConfig,
+                0u64,
+            ));
+            let mut input = header.as_bytes().to_vec();
+            input.extend_from_slice(register.as_bytes());
+            handler.target = None;
+            let result = <NativeHandler as HypercallDispatch<crate::HvSetVpRegisters>>::dispatch(
+                &mut handler,
+                HypercallParameters {
+                    control: Control::new().with_rep_count(1),
+                    input: &input,
+                    output: &mut [],
+                },
+            )
+            .result();
+            if reserved_vtl == 0 && reserved_header == 0 {
+                assert_eq!(result, Ok(()));
+                assert_eq!(handler.target, Some(12));
+            } else {
+                assert_eq!(result, Err(HvError::InvalidParameter));
+                assert_eq!(handler.target, None);
+            }
         }
     }
 

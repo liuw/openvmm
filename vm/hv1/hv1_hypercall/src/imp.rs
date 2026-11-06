@@ -445,15 +445,34 @@ pub trait SetVpRegisters {
         vtl: Option<Vtl>,
         registers: &[HvRegisterAssoc],
     ) -> HvRepResult;
+
+    /// Sets registers without narrowing native VTL identifiers to named VTLs.
+    fn set_vp_registers_raw(
+        &mut self,
+        partition_id: u64,
+        vp_index: u32,
+        vtl: defs::HvInputVtl,
+        registers: &[HvRegisterAssoc],
+    ) -> HvRepResult {
+        self.set_vp_registers(
+            partition_id,
+            vp_index,
+            vtl.target_vtl().map_err(|error| (error, 0))?,
+            registers,
+        )
+    }
 }
 
 impl<T: SetVpRegisters> HypercallDispatch<HvSetVpRegisters> for T {
     fn dispatch(&mut self, params: HypercallParameters<'_>) -> HypercallOutput {
         HvSetVpRegisters::run(params, |header, input, _output| {
-            self.set_vp_registers(
+            if header.target_vtl.reserved() != 0 || header.rsvd != [0; 3] {
+                return Err((HvError::InvalidParameter, 0));
+            }
+            self.set_vp_registers_raw(
                 header.partition_id,
                 header.vp_index,
-                header.target_vtl.target_vtl().map_err(|err| (err, 0))?,
+                header.target_vtl,
                 input,
             )
         })
@@ -624,6 +643,22 @@ pub trait ModifyVtlProtectionMask {
         target_vtl: Option<Vtl>,
         gpa_pages: &[u64],
     ) -> HvRepResult;
+
+    /// Preserves the ABI-sized selector for native hypervisor implementations.
+    fn modify_vtl_protection_mask_raw(
+        &mut self,
+        partition_id: u64,
+        map_flags: hvdef::HvMapGpaFlags,
+        target_vtl: defs::HvInputVtl,
+        gpa_pages: &[u64],
+    ) -> HvRepResult {
+        self.modify_vtl_protection_mask(
+            partition_id,
+            map_flags,
+            target_vtl.target_vtl().map_err(|error| (error, 0))?,
+            gpa_pages,
+        )
+    }
 }
 
 /// Defines the `HvModifyVtlProtectionMask` hypercall.
@@ -637,10 +672,13 @@ pub type HvModifyVtlProtectionMask = RepHypercall<
 impl<T: ModifyVtlProtectionMask> HypercallDispatch<HvModifyVtlProtectionMask> for T {
     fn dispatch(&mut self, params: HypercallParameters<'_>) -> HypercallOutput {
         HvModifyVtlProtectionMask::run(params, |header, input, _output| {
-            self.modify_vtl_protection_mask(
+            if header.target_vtl.reserved() != 0 || header.reserved != [0; 3] {
+                return Err((HvError::InvalidParameter, 0));
+            }
+            self.modify_vtl_protection_mask_raw(
                 header.partition_id,
                 header.map_flags,
-                header.target_vtl.target_vtl().map_err(|err| (err, 0))?,
+                header.target_vtl,
                 input,
             )
         })

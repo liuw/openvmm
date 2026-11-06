@@ -758,6 +758,7 @@ open_enum! {
         HvCallFlushGuestPhysicalAddressList = 0x00B0,
         HvCallSignalEventDirect = 0x00C0,
         HvCallPostMessageDirect = 0x00C1,
+        HvCallReleaseSparseGpaPageHostAccess = 0x00D3,
         HvCallCheckSparseGpaPageVtlAccess = 0x00D4,
         HvCallAcceptGpaPages = 0x00D9,
         HvCallModifySparseGpaPageHostVisibility = 0x00DB,
@@ -2091,6 +2092,15 @@ pub mod hypercall {
         pub target_vtl: HvInputVtl,
         pub reserved: [u8; 3],
     }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Debug, IntoBytes, Immutable, KnownLayout, FromBytes)]
+    pub struct ModifySparseGpaPageHostAccess {
+        pub partition_id: u64,
+        pub host_access: u32,
+        pub reserved: u32,
+    }
+    const_assert!(size_of::<ModifySparseGpaPageHostAccess>() == 0x10);
 
     #[repr(C)]
     #[derive(Copy, Clone, Debug, IntoBytes, Immutable, KnownLayout, FromBytes)]
