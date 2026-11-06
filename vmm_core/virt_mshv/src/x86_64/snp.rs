@@ -1068,6 +1068,7 @@ impl MshvProcessor<'_> {
     fn dispatch_snp_hypercall(&mut self, regs: &mut HvX64RegisterPage) -> (u16, u8) {
         let mut handler = MshvHypercallHandler {
             partition: self.partition,
+            vcpufd: self.runner.vcpufd,
             vtl: VtlId::BASE,
             reg_page: regs,
             caller_vp: self.vpindex,

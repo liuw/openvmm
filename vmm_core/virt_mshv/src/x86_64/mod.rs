@@ -24,6 +24,7 @@ use crate::common_synthetic_features;
 use crate::create_vm_with_retry;
 use crate::vtl::PartitionVtlExt;
 use crate::vtl::VpVtlExt;
+use crate::vtl::VtlError;
 use crate::vtl::VtlId;
 
 use guestmem::DoorbellRegistration;
@@ -44,6 +45,7 @@ use mshv_ioctls::InterruptRequest;
 use mshv_ioctls::VcpuFd;
 use pal::unix::pthread::Pthread;
 use parking_lot::Mutex;
+use parking_lot::RwLock;
 use pci_core::msi::SignalMsi;
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
@@ -688,6 +690,8 @@ impl ProtoPartition for MshvProtoPartition<'_> {
             vtl_mask: self.vtl_mask,
             vtl_quiescing: false.into(),
             vtl_update_lock: Mutex::new(()),
+            vtl_run_lock: RwLock::new(()),
+            vtl_configuration_failed: false.into(),
         });
         inner.add_snp_vmsa_mapping()?;
 
@@ -815,7 +819,7 @@ impl MshvPartition {
     ) -> Result<(), Error> {
         self.inner
             .enable_guest_vtl(vtl, flags)
-            .map_err(|error| ErrorInner::Vtl(crate::vtl::VtlError::Hypervisor(error)).into())
+            .map_err(|error| ErrorInner::Vtl(VtlError::Hypervisor(error)).into())
     }
 
     /// Updates lower-VTL permissions. Stop all VPs first; failures report the
@@ -1310,6 +1314,7 @@ impl MshvProcessor<'_> {
             info.header.execution_state.cr0_pe() && info.header.execution_state.efer_lma();
         let mut handler = MshvHypercallHandler {
             partition: self.partition,
+            vcpufd: self.runner.vcpufd,
             vtl: self.runner.active_vtl(),
             reg_page: self.runner.reg_page(),
             caller_vp: self.vpindex,
@@ -1691,6 +1696,7 @@ impl hv1_hypercall::X64RegisterState for MshvHypercallHandler<'_> {
 
 pub(crate) struct MshvHypercallHandler<'a> {
     pub(crate) partition: &'a MshvPartitionInner,
+    vcpufd: &'a VcpuFd,
     vtl: VtlId,
     pub(crate) reg_page: &'a mut HvX64RegisterPage,
     pub(crate) caller_vp: VpIndex,
@@ -1713,8 +1719,323 @@ impl MshvHypercallHandler<'_> {
             hv1_hypercall::HvGetVpIndexFromApicId,
             hv1_hypercall::HvX64StartVirtualProcessor,
             hv1_hypercall::HvEnablePartitionVtl,
+            hv1_hypercall::HvSetVpRegisters,
+            hv1_hypercall::HvModifyVtlProtectionMask,
+            hv1_hypercall::HvX64TranslateVirtualAddress,
+            hv1_hypercall::HvX64TranslateVirtualAddressEx,
         ],
     );
+}
+
+impl hv1_hypercall::TranslateVirtualAddressX64 for MshvHypercallHandler<'_> {
+    fn translate_virtual_address(
+        &mut self,
+        partition_id: u64,
+        vp_index: u32,
+        flags: hvdef::hypercall::TranslateGvaControlFlagsX64,
+        gva_page: u64,
+    ) -> hvdef::HvResult<hvdef::hypercall::TranslateVirtualAddressOutput> {
+        let output =
+            self.translate_guest_virtual_address(partition_id, vp_index, flags, gva_page)?;
+        let result = output.translation_result.result;
+        if result.result_code() == hvdef::hypercall::TranslateGvaResultCode::SUCCESS.0 {
+            Ok(hvdef::hypercall::TranslateVirtualAddressOutput {
+                translation_result: result,
+                gpa_page: output.gpa_page,
+            })
+        } else {
+            Ok(hvdef::hypercall::TranslateVirtualAddressOutput {
+                translation_result: hvdef::hypercall::TranslateGvaResult::new()
+                    .with_result_code(result.result_code()),
+                gpa_page: 0,
+            })
+        }
+    }
+}
+
+impl hv1_hypercall::TranslateVirtualAddressExX64 for MshvHypercallHandler<'_> {
+    fn translate_virtual_address_ex(
+        &mut self,
+        partition_id: u64,
+        vp_index: u32,
+        flags: hvdef::hypercall::TranslateGvaControlFlagsX64,
+        gva_page: u64,
+    ) -> hvdef::HvResult<hvdef::hypercall::TranslateVirtualAddressExOutputX64> {
+        self.translate_guest_virtual_address(partition_id, vp_index, flags, gva_page)
+    }
+}
+
+impl MshvHypercallHandler<'_> {
+    fn translate_guest_virtual_address(
+        &mut self,
+        partition_id: u64,
+        vp_index: u32,
+        flags: hvdef::hypercall::TranslateGvaControlFlagsX64,
+        gva_page: u64,
+    ) -> hvdef::HvResult<hvdef::hypercall::TranslateVirtualAddressExOutputX64> {
+        if self.isolated || self.partition.vtl_mask == 1 {
+            return Err(hvdef::HvError::InvalidHypercallCode);
+        }
+        let target = crate::vtl::translation_target(
+            partition_id,
+            vp_index,
+            self.caller_vp.index(),
+            self.vtl,
+            flags,
+            gva_page,
+            self.partition.vtl_mask,
+        )?;
+        self.partition
+            .with_quiesced_vtls(|| {
+                let mut restore_tlb = None;
+                if flags.tlb_flush_inhibit() {
+                    // Acquire in the caller's bank before walking the lower VTL.
+                    // This lock survives resume and is released by the guest.
+                    let name = HvX64RegisterName(
+                        HvX64RegisterName::VsmVpSecureConfigVtl0.0 + u32::from(target.value()),
+                    );
+                    let mut registers = [HvRegisterAssoc::from((name, 0u64))];
+                    crate::vtl::get_registers(
+                        self.vcpufd,
+                        self.caller_vp.index(),
+                        self.vtl,
+                        &mut registers,
+                    )?;
+                    let config =
+                        hvdef::HvRegisterVsmVpSecureVtlConfig::from(registers[0].value.as_u64());
+                    if !config.tlb_locked() {
+                        registers[0].value = u64::from(config.with_tlb_locked(true)).into();
+                        if let Err(error) = crate::vtl::set_registers(
+                            self.vcpufd,
+                            self.caller_vp.index(),
+                            self.vtl,
+                            &registers,
+                        ) {
+                            if matches!(&error, crate::KernelError::Kernel(_)) {
+                                self.partition
+                                    .vtl_configuration_failed
+                                    .store(true, std::sync::atomic::Ordering::Release);
+                            }
+                            return Err(error.into());
+                        }
+                        restore_tlb = Some((name, u64::from(config)));
+                    }
+                }
+                let mut output = match crate::vtl::translate_gva(
+                    self.vcpufd,
+                    self.caller_vp.index(),
+                    target,
+                    flags,
+                    gva_page,
+                ) {
+                    Ok(output) => output,
+                    Err(error) => {
+                        if let Some((name, old_config)) = restore_tlb {
+                            let registers = [HvRegisterAssoc::from((name, old_config))];
+                            if let Err(restore_error) = crate::vtl::set_registers(
+                                self.vcpufd,
+                                self.caller_vp.index(),
+                                self.vtl,
+                                &registers,
+                            ) {
+                                tracelimit::error_ratelimited!(
+                                    ?error, ?restore_error,
+                                    "failed to restore native guest TLB lock after translation error"
+                                );
+                                self.partition.vtl_configuration_failed
+                                    .store(true, std::sync::atomic::Ordering::Release);
+                                return Err(restore_error.into());
+                            }
+                        }
+                        return Err(match error {
+                            crate::KernelError::Hypercall {
+                                error: hvdef::HvError::OperationFailed,
+                                ..
+                            } => VtlError::Hypervisor(hvdef::HvError::Timeout),
+                            error => error.into(),
+                        });
+                    }
+                };
+                let event = crate::vtl::guest_translation_intercept(
+                    self.vtl,
+                    self.partition.vtl_mask,
+                    &mut output,
+                ).inspect_err(|_| {
+                    self.partition.vtl_configuration_failed
+                        .store(true, std::sync::atomic::Ordering::Release);
+                })?;
+                if let Some(event) = event {
+                    let registers = [
+                        HvRegisterAssoc::from((
+                            HvX64RegisterName::PendingEvent0,
+                            u128::from(event.reg_0),
+                        )),
+                        HvRegisterAssoc::from((
+                            HvX64RegisterName::PendingEvent1,
+                            u128::from(event.reg_1),
+                        )),
+                    ];
+                    if let Err(error) = crate::vtl::set_registers(
+                        self.vcpufd,
+                        self.caller_vp.index(),
+                        self.vtl,
+                        &registers,
+                    ) {
+                        // A partial event write cannot safely be resumed.
+                        self.partition
+                            .vtl_configuration_failed
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        return Err(error.into());
+                    }
+                    return Err(hvdef::HvError::Timeout.into());
+                }
+                Ok(output)
+            })
+            .map_err(|error| {
+                tracelimit::warn_ratelimited!(
+                    caller_vtl = ?self.vtl, ?target, gva_page,
+                    error = &error as &dyn std::error::Error,
+                    "native guest virtual-address translation failed"
+                );
+                error.guest_error()
+            })
+    }
+}
+
+impl hv1_hypercall::SetVpRegisters for MshvHypercallHandler<'_> {
+    fn set_vp_registers(
+        &mut self,
+        partition_id: u64,
+        vp_index: u32,
+        vtl: Option<Vtl>,
+        registers: &[HvRegisterAssoc],
+    ) -> hv1_hypercall::HvRepResult {
+        self.set_vp_registers_raw(partition_id, vp_index, vtl.into(), registers)
+    }
+
+    fn set_vp_registers_raw(
+        &mut self,
+        partition_id: u64,
+        vp_index: u32,
+        vtl: hvdef::hypercall::HvInputVtl,
+        registers: &[HvRegisterAssoc],
+    ) -> hv1_hypercall::HvRepResult {
+        if self.isolated || self.partition.vtl_mask == 1 {
+            return Err((hvdef::HvError::InvalidHypercallCode, 0));
+        }
+        let target = crate::vtl::vsm_config_target(
+            partition_id,
+            vp_index,
+            self.caller_vp.index(),
+            self.vtl,
+            vtl,
+            self.partition.vtl_mask,
+        )
+        .map_err(|error| {
+            tracelimit::warn_ratelimited!(
+                partition_id,
+                vp_index,
+                caller_vp = self.caller_vp.index(),
+                caller_vtl = ?self.vtl,
+                input_vtl = u8::from(vtl),
+                ?error,
+                "invalid native VSM register target"
+            );
+            (error, 0)
+        })?;
+        for (index, register) in registers.iter().enumerate() {
+            if register.name != HvX64RegisterName::VsmPartitionConfig.into() {
+                tracelimit::warn_ratelimited!(
+                    ?target,
+                    name = ?register.name,
+                    "unsupported native register hypercall"
+                );
+                return Err((hvdef::HvError::InvalidParameter, index));
+            }
+            self.partition
+                .configure_guest_vtl(self.vcpufd, self.caller_vp, target, register)
+                .map_err(|error| {
+                    tracelimit::warn_ratelimited!(
+                        ?target,
+                        error = &error as &dyn std::error::Error,
+                        "guest VSM partition configuration failed"
+                    );
+                    (error.guest_error(), index)
+                })?;
+        }
+        Ok(())
+    }
+}
+
+impl hv1_hypercall::ModifyVtlProtectionMask for MshvHypercallHandler<'_> {
+    fn modify_vtl_protection_mask(
+        &mut self,
+        partition_id: u64,
+        map_flags: hvdef::HvMapGpaFlags,
+        target_vtl: Option<Vtl>,
+        gpa_pages: &[u64],
+    ) -> hv1_hypercall::HvRepResult {
+        self.modify_vtl_protection_mask_raw(partition_id, map_flags, target_vtl.into(), gpa_pages)
+    }
+
+    fn modify_vtl_protection_mask_raw(
+        &mut self,
+        partition_id: u64,
+        map_flags: hvdef::HvMapGpaFlags,
+        target_vtl: hvdef::hypercall::HvInputVtl,
+        gpa_pages: &[u64],
+    ) -> hv1_hypercall::HvRepResult {
+        if self.isolated || self.partition.vtl_mask == 1 {
+            return Err((hvdef::HvError::InvalidHypercallCode, 0));
+        }
+        let target = crate::vtl::vsm_config_target(
+            partition_id,
+            hvdef::HV_VP_INDEX_SELF,
+            self.caller_vp.index(),
+            self.vtl,
+            target_vtl,
+            self.partition.vtl_mask,
+        )
+        .map_err(|error| (error, 0))?;
+        for page in gpa_pages {
+            let is_ram = page.checked_mul(hvdef::HV_PAGE_SIZE).is_some_and(|gpa| {
+                self.partition
+                    .mem_layout
+                    .ram()
+                    .iter()
+                    .any(|ram| ram.range.start() <= gpa && gpa < ram.range.end())
+            });
+            if !is_ram {
+                tracelimit::warn_ratelimited!(
+                    gpa_page = page,
+                    "native VTL protection request references unmapped RAM"
+                );
+                return Err((hvdef::HvError::OperationDenied, 0));
+            }
+        }
+        self.partition
+            .with_quiesced_vtls(|| {
+                let state = self
+                    .partition
+                    .retry_vtl_operation(|| self.partition.vmfd.vtl_state())?;
+                if state.enabled_vtls & target.mask() == 0 {
+                    return Err(hvdef::HvError::InvalidVtlState.into());
+                }
+                crate::vtl::release_host_access(&self.partition.vmfd, gpa_pages).map_err(Into::into)
+            })
+            .map_err(|error| {
+                tracelimit::warn_ratelimited!(
+                    ?target,
+                    flags = u32::from(map_flags),
+                    error = &error as &dyn std::error::Error,
+                    "native VTL host-access release failed"
+                );
+                (error.guest_error(), 0)
+            })?;
+        // Retry at the original REP position. Releasing parent access is not a
+        // guest permission update; Hyper-V must still validate and execute it.
+        Err((hvdef::HvError::Timeout, 0))
+    }
 }
 
 impl hv1_hypercall::EnablePartitionVtl for MshvHypercallHandler<'_> {
@@ -1760,50 +2081,142 @@ impl Drop for QuiescedVtlUpdate<'_> {
 }
 
 impl MshvPartitionInner {
-    fn enable_guest_vtl(
+    fn retry_vtl_operation<T>(
         &self,
-        vtl: VtlId,
-        flags: hvdef::hypercall::EnablePartitionVtlFlags,
-    ) -> hvdef::HvResult<()> {
-        let _lock = self
-            .vtl_update_lock
-            .try_lock()
-            .ok_or(hvdef::HvError::Timeout)?;
-        self.vtl_quiescing
-            .store(true, std::sync::atomic::Ordering::Release);
-        let _quiesced = QuiescedVtlUpdate(self);
+        mut operation: impl FnMut() -> Result<T, VtlError>,
+    ) -> Result<T, VtlError> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
         loop {
-            match self.vmfd.enable_vtl(vtl, flags) {
-                Ok(()) => return Ok(()),
+            match operation() {
                 Err(error) if error.is_busy() && std::time::Instant::now() < deadline => {
-                    // Retry kicks as well as the ioctl: a signal can arrive
-                    // just before a peer enters MSHV_RUN_VP.
                     for vp in &self.vps {
                         if let Some(thread) = *vp.thread.read() {
                             if thread != Pthread::current() {
-                                thread.signal(libc::SIGRTMIN()).map_err(|error| {
-                                    tracelimit::error_ratelimited!(
-                                        error = &error as &dyn std::error::Error,
-                                        "failed to quiesce VP for VTL enable"
-                                    );
-                                    hvdef::HvError::OperationDenied
-                                })?;
+                                thread.signal(libc::SIGRTMIN())?;
                             }
                         }
                     }
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
-                Err(error) => {
-                    tracelimit::warn_ratelimited!(
-                        ?vtl,
-                        error = &error as &dyn std::error::Error,
-                        "guest VTL enable failed"
-                    );
-                    return Err(error.guest_error());
-                }
+                result => return result,
             }
         }
+    }
+
+    fn with_quiesced_vtls<T>(
+        &self,
+        operation: impl FnOnce() -> Result<T, VtlError>,
+    ) -> Result<T, VtlError> {
+        let _lock = self
+            .vtl_update_lock
+            .try_lock()
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EBUSY))?;
+        self.vtl_quiescing
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _quiesced = QuiescedVtlUpdate(self);
+        // Exclude entry into MSHV_RUN_VP for the entire multi-ioctl update.
+        let _runs = self.retry_vtl_operation(|| {
+            self.vtl_run_lock
+                .try_write()
+                .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EBUSY).into())
+        })?;
+        operation()
+    }
+
+    fn enable_guest_vtl(
+        &self,
+        vtl: VtlId,
+        flags: hvdef::hypercall::EnablePartitionVtlFlags,
+    ) -> hvdef::HvResult<()> {
+        self.with_quiesced_vtls(|| self.retry_vtl_operation(|| self.vmfd.enable_vtl(vtl, flags)))
+            .map_err(|error| {
+                tracelimit::warn_ratelimited!(
+                    ?vtl,
+                    error = &error as &dyn std::error::Error,
+                    "guest VTL enable failed"
+                );
+                error.guest_error()
+            })
+    }
+
+    fn configure_guest_vtl(
+        &self,
+        vcpufd: &VcpuFd,
+        vp: VpIndex,
+        vtl: VtlId,
+        register: &HvRegisterAssoc,
+    ) -> Result<(), VtlError> {
+        self.with_quiesced_vtls(|| {
+            let state = self.retry_vtl_operation(|| self.vmfd.vtl_state())?;
+            if state.enabled_vtls & vtl.mask() == 0 {
+                return Err(hvdef::HvError::InvalidVtlState.into());
+            }
+            let mut old = [HvRegisterAssoc::from((
+                HvX64RegisterName::VsmPartitionConfig,
+                0u64,
+            ))];
+            self.retry_vtl_operation(|| {
+                crate::vtl::get_registers(vcpufd, vp.index(), vtl, &mut old).map_err(Into::into)
+            })?;
+            let old = hvdef::HvRegisterVsmPartitionConfig::from(old[0].value.as_u64());
+            if let Err(error) = self.retry_vtl_operation(|| {
+                crate::vtl::set_registers(vcpufd, vp.index(), vtl, std::slice::from_ref(register))
+                    .map_err(Into::into)
+            }) {
+                if matches!(&error, VtlError::Io(_)) {
+                    self.vtl_configuration_failed
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                return Err(error);
+            }
+            let config = hvdef::HvRegisterVsmPartitionConfig::from(register.value.as_u64());
+            if config.enable_vtl_protection() && !old.enable_vtl_protection() {
+                // The hypervisor validates the value but leaves child RAM defaults to
+                // the parent. No VP can resume until every mapped RAM range is covered.
+                let flags =
+                    hvdef::HvMapGpaFlags::from(u32::from(config.default_vtl_protection_mask()));
+                for ram in self.mem_layout.ram() {
+                    let mut pages = (ram.range.start() / hvdef::HV_PAGE_SIZE)
+                        ..(ram.range.end() / hvdef::HV_PAGE_SIZE);
+                    loop {
+                        let batch: Vec<_> = pages
+                            .by_ref()
+                            .take(crate::vtl::MAX_PROTECTION_PAGES)
+                            .collect();
+                        if batch.is_empty() {
+                            break;
+                        }
+                        if let Err(error) = self.retry_vtl_operation(|| {
+                            self.vmfd
+                                .modify_vtl_protection(vtl, &batch, flags)
+                                .map_err(|error| {
+                                    tracelimit::error_ratelimited!(
+                                        ?vtl,
+                                        gpa_page = batch[0],
+                                        pages_processed = error.pages_processed,
+                                        error = &error.error as &dyn std::error::Error,
+                                        "failed to apply native VTL default protections"
+                                    );
+                                    VtlError::Io(error.error)
+                                })
+                        }) {
+                            // Enabling protection is irreversible. Fail closed if its
+                            // default permissions could only be applied partially.
+                            self.vtl_configuration_failed
+                                .store(true, std::sync::atomic::Ordering::Release);
+                            return Err(error);
+                        }
+                    }
+                }
+                tracelimit::info_ratelimited!(
+                    ?vtl,
+                    enabled_vtls = state.enabled_vtls,
+                    config = u64::from(config),
+                    "native guest VTL protection enabled"
+                );
+            }
+            Ok(())
+        })
     }
 }
 

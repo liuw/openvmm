@@ -393,6 +393,11 @@ struct MshvPartitionInner {
     #[cfg(guest_arch = "x86_64")]
     #[inspect(skip)]
     vtl_update_lock: Mutex<()>,
+    #[cfg(guest_arch = "x86_64")]
+    #[inspect(skip)]
+    vtl_run_lock: RwLock<()>,
+    #[cfg(guest_arch = "x86_64")]
+    vtl_configuration_failed: AtomicBool,
     /// aarch64 GIC MSI controller config, used to decode PCIe MSIs into SPI
     /// assertions via a v2m frame.
     #[cfg(guest_arch = "aarch64")]
@@ -509,6 +514,10 @@ impl virt::ResetPartition for MshvPartition {
             vtl_quiescing: _,
             #[cfg(guest_arch = "x86_64")]
                 vtl_update_lock: _,
+            #[cfg(guest_arch = "x86_64")]
+                vtl_run_lock: _,
+            #[cfg(guest_arch = "x86_64")]
+                vtl_configuration_failed: _,
             #[cfg(guest_arch = "aarch64")]
                 gic_msi: _,
         } = inner.as_ref();
@@ -901,6 +910,17 @@ impl virt::Processor for MshvProcessor<'_> {
             })
             .await;
 
+            #[cfg(guest_arch = "x86_64")]
+            if self
+                .partition
+                .vtl_configuration_failed
+                .load(Ordering::Acquire)
+            {
+                return Err(dev.fatal_error(Box::new(io::Error::other(
+                    "native VTL protection setup failed; the partition cannot resume",
+                ))));
+            }
+
             // Flush any messages enqueued by device threads.
             let pending = vpinner.message_queues_pending.swap(0, Ordering::SeqCst);
             for (vtl, queues) in vpinner.message_queues.iter().enumerate() {
@@ -918,7 +938,27 @@ impl virt::Processor for MshvProcessor<'_> {
                 .flush_native_registers(self.vpindex)
                 .map_err(|error| dev.fatal_error(Box::new(error)))?;
 
-            match self.runner.run() {
+            let result = {
+                #[cfg(guest_arch = "x86_64")]
+                let _run_guard = if self.partition.vtl_mask != 1 {
+                    let Some(guard) = self.partition.vtl_run_lock.try_read() else {
+                        continue;
+                    };
+                    if self.partition.vtl_quiescing.load(Ordering::Acquire)
+                        || self
+                            .partition
+                            .vtl_configuration_failed
+                            .load(Ordering::Acquire)
+                    {
+                        continue;
+                    }
+                    Some(guard)
+                } else {
+                    None
+                };
+                self.runner.run()
+            };
+            match result {
                 Ok(exit) => {
                     self.handle_exit(&exit, dev).await?;
                     #[cfg(guest_arch = "x86_64")]

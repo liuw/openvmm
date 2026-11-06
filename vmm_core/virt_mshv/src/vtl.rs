@@ -22,13 +22,14 @@ use std::io;
 use std::num::NonZeroU16;
 use std::os::fd::AsRawFd;
 use thiserror::Error;
+use zerocopy::FromBytes;
 use zerocopy::FromZeros;
 use zerocopy::IntoBytes;
 
 /// Number of bits in the kernel's VTL sets, not a host capability.
 pub const MAX_VTLS: usize = u16::BITS as usize;
 const MSHV_PT_BIT_VTL: u32 = 8;
-const MAX_PROTECTION_PAGES: usize = 510;
+pub(crate) const MAX_PROTECTION_PAGES: usize = 510;
 const IOCTL_TYPE: u32 = 0xb8;
 
 /// A VTL identifier representable by the MSHV ABI.
@@ -74,6 +75,99 @@ impl From<hvdef::Vtl> for VtlId {
     }
 }
 
+pub(crate) fn vsm_config_target(
+    partition_id: u64,
+    vp_index: u32,
+    caller_vp: u32,
+    caller_vtl: VtlId,
+    input_vtl: HvInputVtl,
+    supported_vtls: u16,
+) -> Result<VtlId, HvError> {
+    let target = native_vtl_target(
+        partition_id,
+        vp_index,
+        caller_vp,
+        caller_vtl,
+        input_vtl,
+        supported_vtls,
+    )?;
+    if target == VtlId::BASE {
+        return Err(HvError::InvalidParameter);
+    }
+    Ok(target)
+}
+
+fn native_vtl_target(
+    partition_id: u64,
+    vp_index: u32,
+    caller_vp: u32,
+    caller_vtl: VtlId,
+    input_vtl: HvInputVtl,
+    supported_vtls: u16,
+) -> Result<VtlId, HvError> {
+    if partition_id != hvdef::HV_PARTITION_ID_SELF {
+        return Err(HvError::InvalidPartitionId);
+    }
+    if vp_index != hvdef::HV_VP_INDEX_SELF && vp_index != caller_vp {
+        return Err(HvError::InvalidVpIndex);
+    }
+    if input_vtl.reserved() != 0 {
+        return Err(HvError::InvalidParameter);
+    }
+    let target = if input_vtl.use_target_vtl() {
+        VtlId::try_from(input_vtl.target_vtl_value()).map_err(|error| error.guest_error())?
+    } else {
+        caller_vtl
+    };
+    if target > caller_vtl || supported_vtls & target.mask() == 0 {
+        return Err(HvError::AccessDenied);
+    }
+    Ok(target)
+}
+
+pub(crate) fn translation_target(
+    partition_id: u64,
+    vp_index: u32,
+    caller_vp: u32,
+    caller_vtl: VtlId,
+    flags: hvdef::hypercall::TranslateGvaControlFlagsX64,
+    gva_page: u64,
+    supported_vtls: u16,
+) -> Result<VtlId, HvError> {
+    let target = native_vtl_target(
+        partition_id,
+        vp_index,
+        caller_vp,
+        caller_vtl,
+        flags.input_vtl(),
+        supported_vtls,
+    )?;
+    let allowed = hvdef::hypercall::TranslateGvaControlFlagsX64::new()
+        .with_validate_read(true)
+        .with_validate_write(true)
+        .with_validate_execute(true)
+        .with_privilege_exempt(true)
+        .with_set_page_table_bits(true)
+        .with_tlb_flush_inhibit(true)
+        .with_supervisor_access(true)
+        .with_user_access(true)
+        .with_enforce_smap(true)
+        .with_override_smap(true)
+        .with_shadow_stack(true)
+        .with_input_vtl(
+            HvInputVtl::new()
+                .with_use_target_vtl(true)
+                .with_target_vtl_value(15),
+        );
+    if u64::from(flags) & !u64::from(allowed) != 0
+        || (flags.tlb_flush_inhibit() && target == caller_vtl)
+        || gva_page.checked_mul(hvdef::HV_PAGE_SIZE).is_none()
+    {
+        return Err(HvError::InvalidParameter);
+    }
+    Ok(target)
+}
+
 /// A rejected identifier, kernel operation, or hypervisor operation.
 #[derive(Debug, Error)]
 pub enum VtlError {
@@ -86,6 +180,15 @@ pub enum VtlError {
     /// The hypervisor's original status, retained across the ioctl.
     #[error("hypervisor rejected VTL operation")]
     Hypervisor(#[from] HvError),
+}
+
+impl From<KernelError> for VtlError {
+    fn from(error: KernelError) -> Self {
+        match error {
+            KernelError::Kernel(error) => Self::Io(error),
+            KernelError::Hypercall { error, .. } => Self::Hypervisor(error),
+        }
+    }
 }
 
 impl VtlError {
@@ -485,6 +588,117 @@ pub(crate) fn set_registers(
     Ok(())
 }
 
+pub(crate) fn translate_gva(
+    fd: &VcpuFd,
+    vp_index: u32,
+    vtl: VtlId,
+    flags: hvdef::hypercall::TranslateGvaControlFlagsX64,
+    gva_page: u64,
+) -> Result<hvdef::hypercall::TranslateVirtualAddressExOutputX64, KernelError> {
+    let input = hvdef::hypercall::TranslateVirtualAddressX64 {
+        partition_id: 0,
+        vp_index,
+        reserved: 0,
+        // The guest owns any requested lock. Resuming a higher VTL does not
+        // release a parent lock acquired in the lower VTL's register bank.
+        control_flags: flags
+            .with_input_vtl(vtl.input())
+            .with_tlb_flush_inhibit(false),
+        gva_page,
+    };
+    let mut output = hvdef::hypercall::TranslateVirtualAddressExOutputX64::new_zeroed();
+    let mut args = mshv_bindings::mshv_root_hvcall {
+        code: hvdef::HypercallCode::HvCallTranslateVirtualAddressEx.0,
+        in_sz: size_of_val(&input) as u16,
+        out_sz: size_of_val(&output) as u16,
+        in_ptr: std::ptr::from_ref(&input) as u64,
+        out_ptr: std::ptr::from_mut(&mut output) as u64,
+        ..Default::default()
+    };
+    fd.hvcall(&mut args)?;
+    Ok(output)
+}
+
+pub(crate) fn guest_translation_intercept(
+    caller_vtl: VtlId,
+    supported_vtls: u16,
+    output: &mut hvdef::hypercall::TranslateVirtualAddressExOutputX64,
+) -> Result<Option<hvdef::HvX64PendingEvent>, VtlError> {
+    use hvdef::hypercall::TranslateGvaResultCode as Code;
+
+    if output.translation_result.result.result_code() != Code::INTERCEPT.0 {
+        return Ok(None);
+    }
+    let event = hvdef::HvX64PendingEventMemoryIntercept::read_from_bytes(
+        output.translation_result.event_info.as_bytes(),
+    )
+    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid translation intercept"))?;
+    let target = VtlId::try_from(event.target_vtl)?;
+    if !event.event_header.event_pending()
+        || event.event_header.event_type() != hvdef::HV_X64_PENDING_EVENT_MEMORY_INTERCEPT
+        || target == VtlId::BASE
+        || supported_vtls & target.mask() == 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid translation intercept target",
+        )
+        .into());
+    }
+    if target > caller_vtl {
+        return Ok(Some(output.translation_result.event_info));
+    }
+    if target == caller_vtl {
+        let code = match event.access_type {
+            hvdef::HvInterceptAccessType::READ => Code::GPA_NO_READ_ACCESS,
+            hvdef::HvInterceptAccessType::WRITE => Code::GPA_NO_WRITE_ACCESS,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid page-table access type",
+                )
+                .into());
+            }
+        };
+        output.translation_result.result =
+            hvdef::hypercall::TranslateGvaResult::new().with_result_code(code.0);
+        output.translation_result.event_info = hvdef::HvX64PendingEvent::new_zeroed();
+        output.gpa_page = event.guest_physical_address / hvdef::HV_PAGE_SIZE;
+    }
+    Ok(None)
+}
+
+pub(crate) fn release_host_access(fd: &VmFd, pages: &[u64]) -> Result<(), KernelError> {
+    if pages.is_empty() || pages.len() > MAX_PROTECTION_PAGES {
+        return Err(KernelError::Kernel(io::Error::from_raw_os_error(
+            libc::EINVAL,
+        )));
+    }
+    let mut input = hvdef::hypercall::ModifySparseGpaPageHostAccess {
+        partition_id: 0,
+        host_access: 0,
+        reserved: 0,
+    }
+    .as_bytes()
+    .to_vec();
+    input.extend_from_slice(pages.as_bytes());
+    let mut args = mshv_bindings::mshv_root_hvcall {
+        code: hvdef::HypercallCode::HvCallReleaseSparseGpaPageHostAccess.0,
+        reps: pages.len() as u16,
+        in_sz: input.len() as u16,
+        in_ptr: input.as_ptr() as u64,
+        ..Default::default()
+    };
+    fd.hvcall(&mut args)?;
+    if usize::from(args.reps) != pages.len() {
+        return Err(KernelError::Kernel(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "incomplete GPA host-access release",
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn check_access(
     fd: &VcpuFd,
     vtl: VtlId,
@@ -675,6 +889,156 @@ mod tests {
     use super::*;
     use test_with_tracing::test;
     use zerocopy::FromBytes;
+
+    #[test]
+    fn validates_native_translation_authority_and_lock_target() {
+        let caller = VtlId::try_from(12).unwrap();
+        let lower = VtlId::try_from(10).unwrap();
+        let partition = hvdef::HV_PARTITION_ID_SELF;
+        let flags = hvdef::hypercall::TranslateGvaControlFlagsX64::new()
+            .with_validate_read(true)
+            .with_tlb_flush_inhibit(true)
+            .with_input_vtl(lower.input());
+        let check = |partition, vp, flags, page| {
+            translation_target(partition, vp, 7, caller, flags, page, u16::MAX)
+        };
+        assert_eq!(check(partition, 7, flags, 1), Ok(lower));
+        assert_eq!(
+            check(partition, hvdef::HV_VP_INDEX_SELF, flags, 1),
+            Ok(lower)
+        );
+        assert_eq!(check(0, 7, flags, 1), Err(HvError::InvalidPartitionId));
+        assert_eq!(check(partition, 6, flags, 1), Err(HvError::InvalidVpIndex));
+        assert_eq!(
+            check(
+                partition,
+                7,
+                flags.with_input_vtl(VtlId::try_from(13).unwrap().input()),
+                1
+            ),
+            Err(HvError::AccessDenied)
+        );
+        assert_eq!(
+            check(partition, 7, flags.with_input_vtl(caller.input()), 1),
+            Err(HvError::InvalidParameter)
+        );
+        assert_eq!(
+            check(
+                partition,
+                7,
+                flags
+                    .with_input_vtl(HvInputVtl::CURRENT_VTL)
+                    .with_tlb_flush_inhibit(false),
+                1
+            ),
+            Ok(caller)
+        );
+        assert_eq!(
+            check(partition, 7, flags.with_input_vtl(VtlId::BASE.input()), 1),
+            Ok(VtlId::BASE)
+        );
+        assert_eq!(
+            check(
+                partition,
+                7,
+                flags.with_input_vtl(lower.input().with_reserved(1)),
+                1
+            ),
+            Err(HvError::InvalidParameter)
+        );
+        assert_eq!(
+            check(partition, 7, (u64::from(flags) | (1 << 11)).into(), 1),
+            Err(HvError::InvalidParameter)
+        );
+        assert_eq!(
+            check(partition, 7, flags, u64::MAX),
+            Err(HvError::InvalidParameter)
+        );
+    }
+
+    #[test]
+    fn routes_translation_intercepts_relative_to_guest_caller() {
+        use hvdef::hypercall::TranslateGvaResultCode as Code;
+
+        let caller = VtlId::try_from(12).unwrap();
+        for target in [11, 12, 13, 16] {
+            let event = hvdef::HvX64PendingEventMemoryIntercept {
+                event_header: hvdef::HvX64PendingEventMemoryInterceptPendingEventHeader::new()
+                    .with_event_pending(true)
+                    .with_event_type(hvdef::HV_X64_PENDING_EVENT_MEMORY_INTERCEPT),
+                target_vtl: target,
+                access_type: hvdef::HvInterceptAccessType::READ,
+                access_flags: hvdef::HvX64PendingEventMemoryInterceptAccessFlags::new(),
+                _reserved2: 0,
+                guest_linear_address: 0,
+                guest_physical_address: 0x12345000,
+                _reserved3: 0,
+            };
+            let mut output = hvdef::hypercall::TranslateVirtualAddressExOutputX64::new_zeroed();
+            output.translation_result.result =
+                hvdef::hypercall::TranslateGvaResult::new().with_result_code(Code::INTERCEPT.0);
+            output.translation_result.event_info =
+                hvdef::HvX64PendingEvent::read_from_bytes(event.as_bytes()).unwrap();
+            let result = guest_translation_intercept(caller, u16::MAX, &mut output);
+            match target {
+                11 => {
+                    assert!(result.unwrap().is_none());
+                    assert_eq!(
+                        output.translation_result.result.result_code(),
+                        Code::INTERCEPT.0
+                    );
+                    assert!(output.translation_result.event_info.reg_0.event_pending());
+                }
+                12 => {
+                    assert!(result.unwrap().is_none());
+                    assert_eq!(
+                        output.translation_result.result.result_code(),
+                        Code::GPA_NO_READ_ACCESS.0
+                    );
+                    assert_eq!(output.gpa_page, 0x12345);
+                    assert!(!output.translation_result.event_info.reg_0.event_pending());
+                }
+                13 => assert!(result.unwrap().is_some()),
+                _ => assert!(result.is_err()),
+            }
+        }
+    }
+
+    #[test]
+    fn validates_native_vsm_register_authority_without_narrowing_vtls() {
+        let caller = VtlId::try_from(12).unwrap();
+        let lower = VtlId::try_from(10).unwrap();
+        let higher = VtlId::try_from(13).unwrap();
+        let mask = caller.mask() | lower.mask() | higher.mask() | VtlId::BASE.mask();
+        let check = |partition, vp, input| vsm_config_target(partition, vp, 7, caller, input, mask);
+        let partition = hvdef::HV_PARTITION_ID_SELF;
+        assert_eq!(check(partition, 7, lower.input()), Ok(lower));
+        assert_eq!(
+            check(partition, hvdef::HV_VP_INDEX_SELF, HvInputVtl::CURRENT_VTL),
+            Ok(caller)
+        );
+        assert_eq!(check(0, 7, lower.input()), Err(HvError::InvalidPartitionId));
+        assert_eq!(
+            check(partition, 6, lower.input()),
+            Err(HvError::InvalidVpIndex)
+        );
+        assert_eq!(
+            check(partition, 7, higher.input()),
+            Err(HvError::AccessDenied)
+        );
+        assert_eq!(
+            check(partition, 7, VtlId::try_from(11).unwrap().input()),
+            Err(HvError::AccessDenied)
+        );
+        assert_eq!(
+            check(partition, 7, lower.input().with_reserved(1)),
+            Err(HvError::InvalidParameter)
+        );
+        assert_eq!(
+            check(partition, 7, VtlId::BASE.input()),
+            Err(HvError::InvalidParameter)
+        );
+    }
 
     #[test]
     fn preserves_full_width_vtl_masks_and_selectors() {
