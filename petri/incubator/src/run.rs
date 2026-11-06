@@ -106,6 +106,18 @@ pub fn run_in_incubator(config: IncubatorConfig) -> anyhow::Result<IncubatorOutp
     let bound_command = matches!(config.profile.boot, IncubatorBoot::Mshv(_));
     let code = pal_async::DefaultPool::run_with(async |driver| match &config.profile.incubator {
         IncubatorBackend::Openvmm(profile) => {
+            let ports = profile
+                .tcp_forwards
+                .iter()
+                .map(|forward| net_backend_resources::consomme::HostPortConfig {
+                    protocol: net_backend_resources::consomme::HostPortProtocol::Tcp,
+                    host_address: Some(forward.host.ip().into()),
+                    host_port: net_backend_resources::consomme::HostPort::Fixed(
+                        forward.host.port(),
+                    ),
+                    guest_port: forward.guest_port,
+                })
+                .collect();
             let artifacts = PetriVmArtifacts {
                 backend: petri::openvmm::OpenVmmPetriBackend::from_binary(profile.binary.clone()),
                 firmware,
@@ -131,17 +143,21 @@ pub fn run_in_incubator(config: IncubatorConfig) -> anyhow::Result<IncubatorOutp
                 builder = builder.with_nested_virt();
             }
             builder = match config.profile.boot {
-                IncubatorBoot::Mshv(_) => builder.with_mshv_platform(),
+                IncubatorBoot::Mshv(_) => builder.with_mshv_platform_host_ports(ports),
                 IncubatorBoot::LinuxDirect => builder
                     .with_prebuilt_initrd(initrd)
                     .with_no_vmbus()
                     .with_virtio_vsock(true)
                     .with_virtio_console()
                     .with_serial_output()
-                    .modify_backend(|backend| {
+                    .modify_backend(move |backend| {
                         backend
                             .with_pcie_root_topology_at(0, 1, 1, 1)
-                            .with_virtio_nic("s0rc0rp0", petri::openvmm::NIC_MAC_ADDRESS)
+                            .with_virtio_nic_host_ports(
+                                "s0rc0rp0",
+                                petri::openvmm::NIC_MAC_ADDRESS,
+                                ports,
+                            )
                     }),
             };
             execute(builder, &driver, &config, &signals, bound_command).await

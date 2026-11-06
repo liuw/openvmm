@@ -86,6 +86,19 @@ pub struct OpenvmmConfig {
     /// Expose nested virtualization. Required for mshv boot.
     #[serde(default)]
     pub nested_virt: bool,
+    /// Forward host TCP listeners to ports on the guest's existing NIC.
+    #[serde(default)]
+    pub tcp_forwards: Vec<TcpForward>,
+}
+
+/// A fixed host TCP listener forwarded into the guest.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct TcpForward {
+    /// Explicit host bind address, for example `127.0.0.1:33890`.
+    pub host: std::net::SocketAddr,
+    /// Destination port on the guest.
+    pub guest_port: u16,
 }
 
 /// Guest architecture emulated by an incubator backend.
@@ -258,6 +271,16 @@ impl IncubatorProfile {
                     parse_size(&config.memory)? > 0,
                     "OpenVMM memory must be nonzero"
                 );
+                for forward in &config.tcp_forwards {
+                    anyhow::ensure!(
+                        forward.host.port() != 0,
+                        "TCP forwarding requires a nonzero fixed host port"
+                    );
+                    anyhow::ensure!(
+                        forward.guest_port != 0,
+                        "TCP forwarding requires a nonzero guest port"
+                    );
+                }
                 anyhow::ensure!(
                     self.devices.is_empty(),
                     "extra profile devices are currently supported only by qemu-tcg"
@@ -344,6 +367,51 @@ mod tests {
                 "{error:#}"
             );
         }
+    }
+
+    #[test]
+    fn native_profiles_accept_explicit_tcp_forwards() -> anyhow::Result<()> {
+        for base in [OPENVMM, MSHV] {
+            let profile = IncubatorProfile::from_toml(&format!(
+                "{base}\n\
+                 [[incubator.tcp-forwards]]\n\
+                 host = '127.0.0.1:33890'\n\
+                 guest-port = 3389\n\
+                 [[incubator.tcp-forwards]]\n\
+                 host = '[::1]:2200'\n\
+                 guest-port = 22\n"
+            ))?;
+            profile.validate()?;
+            let IncubatorBackend::Openvmm(config) = profile.incubator else {
+                panic!("expected OpenVMM")
+            };
+            let forwards: Vec<_> = config
+                .tcp_forwards
+                .iter()
+                .map(|forward| (forward.host, forward.guest_port))
+                .collect();
+            assert_eq!(
+                forwards,
+                [
+                    ("127.0.0.1:33890".parse()?, 3389),
+                    ("[::1]:2200".parse()?, 22)
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tcp_forwards_reject_unspecified_ports() -> anyhow::Result<()> {
+        for (host, guest, expected) in [(0, 3389, "host port"), (33890, 0, "guest port")] {
+            let profile = IncubatorProfile::from_toml(&format!(
+                "{MSHV}\n[[incubator.tcp-forwards]]\n\
+                 host = '127.0.0.1:{host}'\nguest-port = {guest}\n"
+            ))?;
+            let error = profile.validate().unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:#}");
+        }
+        Ok(())
     }
 
     #[test]

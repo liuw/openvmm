@@ -4062,6 +4062,7 @@ dependencies = [
  "crossterm",
  "fs-err",
  "futures-concurrency",
+ "net_backend_resources",
  "pal_async",
  "petri",
  "petri_artifacts_common",

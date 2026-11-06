@@ -270,14 +270,34 @@ impl PetriVmConfigOpenVmm {
 
     /// Enable a Consomme-backed virtio-net NIC with configurable receive GSO.
     pub fn with_virtio_nic_rx_gso(
-        mut self,
+        self,
         port_name: &str,
         mac_address: MacAddress,
         enable_rx_gso: bool,
     ) -> Self {
+        self.with_virtio_nic_rx_gso_and_ports(port_name, mac_address, enable_rx_gso, Vec::new())
+    }
+
+    /// Enable a Consomme-backed virtio-net NIC with host port forwarding.
+    pub fn with_virtio_nic_host_ports(
+        self,
+        port_name: &str,
+        mac_address: MacAddress,
+        ports: Vec<net_backend_resources::consomme::HostPortConfig>,
+    ) -> Self {
+        self.with_virtio_nic_rx_gso_and_ports(port_name, mac_address, false, ports)
+    }
+
+    fn with_virtio_nic_rx_gso_and_ports(
+        mut self,
+        port_name: &str,
+        mac_address: MacAddress,
+        enable_rx_gso: bool,
+        ports: Vec<net_backend_resources::consomme::HostPortConfig>,
+    ) -> Self {
         let endpoint = net_backend_resources::consomme::ConsommeHandle {
             cidr: None,
-            ports: Vec::new(),
+            ports,
             recv: None,
         }
         .into_resource();

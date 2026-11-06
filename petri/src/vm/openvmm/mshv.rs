@@ -18,6 +18,15 @@ impl PetriVmBuilder<OpenVmmPetriBackend> {
     /// rather than changing existing ones, and composes with backend modifiers
     /// registered before or after this call. Segment 1 must be available.
     pub fn with_mshv_platform(self) -> Self {
+        self.with_mshv_platform_host_ports(Vec::new())
+    }
+
+    /// Add the [`Self::with_mshv_platform`] configuration with host port
+    /// forwarding on its existing NIC.
+    pub fn with_mshv_platform_host_ports(
+        self,
+        ports: Vec<net_backend_resources::consomme::HostPortConfig>,
+    ) -> Self {
         assert!(
             self.arch() == MachineArch::X86_64
                 && MachineArch::host() == MachineArch::X86_64
@@ -35,10 +44,10 @@ impl PetriVmBuilder<OpenVmmPetriBackend> {
             .with_serial_output()
             .with_boot_device_type(BootDeviceType::PcieVirtioBlk)
             .with_pcie_boot_port("s1rc0rp0")
-            .modify_backend(|backend| {
+            .modify_backend(move |backend| {
                 backend
                     .with_pcie_root_topology_at(1, 1, 1, 2)
-                    .with_virtio_nic("s1rc0rp1", NIC_MAC_ADDRESS)
+                    .with_virtio_nic_host_ports("s1rc0rp1", NIC_MAC_ADDRESS, ports)
             })
     }
 }

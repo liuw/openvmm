@@ -73,6 +73,20 @@ This controls the outer topology, not the child VM's vCPU count. Verify the
 effective hypervisor scheduler in its boot log when comparing ROOT and CORE;
 requesting CORE without SMT can select a classic scheduler instead.
 
+Native OpenVMM profiles can forward TCP ports through the existing guest NIC.
+For example, bind a host loopback listener and forward it to guest port 3389:
+
+```toml
+[[incubator.tcp-forwards]]
+host = "127.0.0.1:33890"
+guest-port = 3389
+```
+
+Both ports must be nonzero. No listeners are created when this list is omitted.
+The guest service must listen on its NIC address, not only guest loopback.
+Use an SSH tunnel to reach a host loopback listener remotely; specifying a
+non-loopback host address instead exposes that listener on that interface.
+
 Incubator supplies Petri with a `UefiGuest::Mshv` boot recipe: resolved kernel
 and payload paths plus an owned, prepared initrd. Petri composes and owns the
 temporary boot disk during VM preparation; the separate mshv platform preset
