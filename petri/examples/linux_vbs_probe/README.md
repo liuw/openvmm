@@ -1,0 +1,157 @@
+# Interactive LVBS demo
+
+The assembled bundle boots a four-CPU, 8-GiB Azure Linux / LVBS guest through
+native MSHV guest-VTL support. Its outer MSHV root has eight CPUs and 32 GiB.
+Secure Boot is deliberately off. The gallery image is
+`lvbs-ss-prod/2610.08.184843657`, with kernel `6.6.157.1-lvbs-1.azl3`.
+
+**This is a manual login / VTL1-initialization demo, not a KMPP acceptance test
+or an attestation demonstration.** On the current test host, KMPP crypto with
+this image executes an unsupported SHA-NI instruction in LiteBox and can panic
+the guest. Do not run `kmpptest` or open a KMPP TA session. Loading the OP-TEE
+driver and inspecting the TEE device nodes are the validated sanity checks.
+The guest's `No TPM chip found` message is expected in this setup.
+
+## Start
+
+On `lsg2104-11`:
+
+```bash
+cd /home/wei/mshv-lvbs-demo-20261107
+./start.sh
+```
+
+Leave that terminal open and wait for `LINUX_VBS_READY`. This marker means
+the guest account and SSH listener are ready; it does not substitute for the
+live VTL1 checks below. Startup is noninteractive and does not read the password.
+Normal starts check file availability and small-file hashes, not the large
+image/binaries. Full integrity verification is optional: `./start.sh --verify`.
+
+In another terminal on the same host:
+
+```bash
+cat /home/wei/mshv-lvbs-demo-20261107.password
+cat /home/wei/mshv-lvbs-demo-20261107/SSH-HOST-KEY.txt
+ssh -p 22220 lvbsdemo@127.0.0.1
+```
+
+Compare the SSH host-key fingerprint with `SSH-HOST-KEY.txt` before accepting
+the first connection, then enter the saved password at the prompt.
+The Ed25519 host key and password remain the same across cold boots.
+The password is two short words and two digits separated by hyphens; its
+owner-only file is outside the directory shared with the VM. Do not put it
+in command arguments, environment variables, logs, or recordings.
+
+The listener is bound only to host loopback. The short demo credential,
+passwordless guest sudo, and preinstalled diagnostic agent are for this private,
+disposable lab only. Do not expose this port or use this image for production.
+
+### Optional: log in directly from the workstation
+
+Keep this tunnel open:
+
+```powershell
+ssh -J t630 -N -L 127.0.0.1:12220:127.0.0.1:22220 lsg2104-11
+```
+
+In another workstation terminal:
+
+```powershell
+ssh -p 12220 lvbsdemo@127.0.0.1
+```
+
+Use the same fingerprint and password. No physical-host firewall changes
+or public guest listener are needed.
+
+## Verify VTL1 by hand
+
+Inside the guest:
+
+```bash
+uname -r
+nproc
+sudo dmesg | grep 'vsm:'
+```
+
+Expect the 128-MiB secure-kernel region, CPU1/CPU2/CPU3 entering their VTL1
+boot threads, and:
+
+```text
+vsm: Ringbuffer initialized in VTL1
+```
+
+These are live boot messages from this VM, not a saved success report. Then:
+
+```bash
+sudo modprobe optee
+echo $?
+ls -l /dev/tee0 /dev/teepriv0
+```
+
+Expect exit status `0` and both character devices. This demonstrates driver
+bring-up and VTL1 initialization, not successful TA cryptographic operations.
+
+## Stop and session behavior
+
+From another physical-host terminal:
+
+```bash
+cd /home/wei/mshv-lvbs-demo-20261107
+./stop.sh
+```
+
+Alternatively, run `sudo poweroff` inside the LVBS guest. Both paths shut
+down the outer VM as well. Use power-off / cold boot, not guest reboot.
+To cancel before readiness, use Ctrl-C in the start terminal.
+
+Guest disk writes use a memory overlay and are discarded on shutdown.
+This includes guest password changes, installed packages, and saved files.
+The fixed prepared login remains available at every fresh start.
+Sessions automatically power off three hours after readiness.
+The separate Windows demo is unchanged and uses a different port.
+
+Each start creates a fresh `runtime/run-*` directory; `runtime/current`
+contains its basename. Inspect `launcher.log`, `linux/serial.log`,
+`linux/openvmm-stderr.log`, and `linux/guest-stderr.log` there if boot fails.
+`SSH-HOST-KEY.txt`, `IMAGE-SOURCE.json`, `SOURCE-VERSIONS.txt`,
+`VALIDATION.txt`, and `SHA256SUMS` record the packaged image and evidence.
+Keep the bundle and its internal artifacts on the authorized test host.
+
+## Launcher and prepared-image contract
+
+These source scripts expect an assembled bundle, not a source checkout:
+
+```text
+start.sh, stop.sh, SHA256SUMS
+bin/incubator, bin/openvmm, bin/pipette, bin/linux_vbs_probe
+artifacts/bzImage, artifacts/initrd, artifacts/MSVM.fd
+artifacts/mshv_host_boot.efi, artifacts/hypervisor/...
+images/lvbs.raw
+scripts/run-linux.sh, scripts/ready.sh, scripts/setup-account.sh
+```
+
+The host needs x86-64 Linux, nested KVM, read/write access to `/dev/kvm`,
+at least 40 GiB of available RAM, Bash, Python 3, and `flock`.
+The copied artifacts make the assembled demo independent of the development
+worktree and earlier validation directories.
+
+The private image contains Pipette's VSock service and a fixed Ed25519 SSH
+host key. A oneshot `lvbs-demo-setup.service` invokes `/lvbs-demo-setup.sh`
+(the bundled `setup-account.sh`) before SSH starts. An `sshd.service` drop-in
+both requires and orders that setup unit. The script consumes the root-only
+`/etc/lvbs-demo.password-hash` through `chpasswd --encrypted`, creates the
+non-expiring `lvbsdemo` account and its sudo rule, and enables password login
+only for that account. The SHA-512 password hash is generated remotely from
+stdin; neither it nor the plaintext credential belongs in source control.
+
+For this non-Azure boot, `/etc/cloud/cloud-init.disabled` disables Azure
+provisioning. `/etc/systemd/network/00-lvbs-demo.network` enables IPv4 DHCP
+on `eth0`; setup enables `systemd-networkd`. All injected image files are
+read back before publishing the private disk. The downloaded original VHD
+is untouched.
+
+The generic probe retains its original check-and-power-off behavior without
+`--hold`. With `--hold`, it closes the script-result logs before publishing
+`OUTPUT_DIR/ready`, then waits for `OUTPUT_DIR/stop.request`, guest power-off,
+or the three-hour limit. Closing the reports before creating the marker avoids
+rename operations unsupported by the shared 9p filesystem.

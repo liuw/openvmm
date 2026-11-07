@@ -3,8 +3,10 @@
 
 //! Run Linux VBS checks over Pipette, then power off the guest.
 //!
-//! Usage: linux_vbs_probe OUTPUT_DIR SHELL_SCRIPT OPENVMM [OPENVMM_ARGS...]
+//! Usage: linux_vbs_probe [--hold] OUTPUT_DIR SHELL_SCRIPT OPENVMM [OPENVMM_ARGS...]
 //! The guest image must start Pipette with its default VSock transport.
+//! With --hold, publish OUTPUT_DIR/ready after the script succeeds and wait for
+//! OUTPUT_DIR/stop.request or guest power-off, for at most three hours.
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -24,6 +26,7 @@ mod linux {
     use std::process::ExitStatus;
     use std::process::Stdio;
     use std::time::Duration;
+    use std::time::Instant;
 
     async fn wait_for_exit(
         driver: &DefaultDriver,
@@ -43,7 +46,8 @@ mod linux {
             .with_writer(std::io::stderr)
             .with_max_level(tracing::Level::INFO)
             .init();
-        let mut args = std::env::args().skip(1);
+        let mut args = std::env::args().skip(1).peekable();
+        let hold = args.next_if(|arg| arg == "--hold").is_some();
         let output = PathBuf::from(args.next().context("expected new output directory")?);
         let script = std::fs::read(args.next().context("expected guest shell script")?)?;
         let executable = args.next().context("expected OpenVMM executable")?;
@@ -110,6 +114,24 @@ mod linux {
                     "Linux VBS checks failed: {}; see guest logs",
                     checks.status
                 );
+                if hold {
+                    // Close the report before publishing the marker; 9p cannot rename.
+                    std::fs::write(output.join("ready"), b"")?;
+                    println!("LINUX_VBS_READY");
+                    let deadline = Instant::now() + Duration::from_secs(3 * 60 * 60);
+                    let mut timer = PolledTimer::new(&driver);
+                    while !output.join("stop.request").try_exists()? && Instant::now() < deadline {
+                        if let Some(status) = child.try_wait()? {
+                            anyhow::ensure!(
+                                status.success(),
+                                "Linux VM exited unsuccessfully: {status}"
+                            );
+                            println!("LINUX_VBS_GUEST_POWERED_OFF");
+                            return Ok(());
+                        }
+                        timer.sleep(Duration::from_secs(1)).await;
+                    }
+                }
                 let mut timeout = CancelContext::new().with_timeout(Duration::from_secs(60));
                 let status = timeout
                     .until_cancelled(async {
