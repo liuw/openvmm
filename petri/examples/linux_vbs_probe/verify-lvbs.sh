@@ -15,6 +15,34 @@ grep -i 'vsm:' /tmp/lvbs-dmesg.log
 grep -q 'Ringbuffer initialized in VTL1' /tmp/lvbs-dmesg.log
 modprobe optee
 printf 'OPTEE_MODPROBE_PASS\n'
+if ! test -c /dev/tpm0 ||
+    ! test "$(cat /sys/class/tpm/tpm0/tpm_version_major)" = 2 ||
+    grep -Fq 'No TPM chip found' /tmp/lvbs-dmesg.log; then
+    printf 'KMPP requires TPM 2.0 during VSM platform-root-key initialization.\n' >&2
+    exit 1
+fi
+if ! grep -qw sha_ni /proc/cpuinfo; then
+    printf 'This LVBS image requires SHA-NI for KMPP in VTL1.\n' >&2
+    exit 1
+fi
+# Cold D-Bus activation can expose the bus name before its object is ready.
+# Wait for the real version methods; retain the supplied crypto error checks.
+systemctl start dbus-com.microsoft.kmpp.service dbus-com.microsoft.kmppctrl.service
+wait_for_version() {
+    local name=$1 method=$2 output deadline=$((SECONDS + 300))
+    until output=$(busctl --system --timeout=10 call "$name" / "$name" "$method" 2>&1); do
+        printf 'Waiting for %s: %s\n' "$name" "$output"
+        if test "$SECONDS" -ge "$deadline"; then
+            printf 'KMPP D-Bus readiness timed out: %s\n' "$name" >&2
+            return 1
+        fi
+        sleep 1
+    done
+    printf '%s %s: %s\n' "$name" "$method" "$output"
+}
+wait_for_version com.microsoft.kmpp GetVersion
+wait_for_version com.microsoft.kmppctrl GetCtrlVersion
+printf 'KMPP_DBUS_READY\n'
 run_and_check() {
     local output
     printf '==> Running: %s\n' "$*"

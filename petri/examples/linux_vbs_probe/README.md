@@ -10,7 +10,10 @@ or an attestation demonstration.** On a host without SHA-NI, KMPP crypto with
 this image executes an unsupported instruction in LiteBox and can panic the
 guest. On such hosts, do not run `kmpptest` or open a KMPP TA session. Loading the OP-TEE
 driver and inspecting the TEE device nodes are the validated sanity checks.
-The guest's `No TPM chip found` message is expected in this setup.
+KMPP also requires a TPM during VSM platform-root-key initialization. The launcher
+provides a private software TPM; Secure Boot remains off. A boot reporting
+`No TPM chip found` is not ready for KMPP, even if OP-TEE loads. This configuration
+does not establish hardware-backed attestation.
 
 ## Start
 
@@ -89,10 +92,31 @@ These are live boot messages from this VM, not a saved success report. Then:
 sudo modprobe optee
 echo $?
 ls -l /dev/tee0 /dev/teepriv0
+ls -l /dev/tpm0
 ```
 
-Expect exit status `0` and both character devices. This demonstrates driver
+Expect exit status `0`, both TEE character devices, and the TPM device. This
+demonstrates driver
 bring-up and VTL1 initialization, not successful TA cryptographic operations.
+
+## Optional KMPP acceptance checks
+
+Only on a SHA-NI-capable host, with TPM 2.0 present during VSM initialization,
+copy `scripts/verify-lvbs.sh` from the assembled bundle into the guest and run
+it as root. The helper refuses the known missing-TPM and missing-SHA cases.
+It starts the image's existing KMPP D-Bus services and waits up to five minutes
+per endpoint for their version methods before running the supplied commands.
+Cold autoactivation otherwise produced a first `GetVersion` warning containing
+`error` even though RSA generation/signing completed. A warm-service run passed
+the original strict checks; readiness avoids depending on that previous run.
+Neither the crypto commands nor their nonzero-exit / `error` rejection change.
+
+`KMPP_VTL1_RSA_PSS_PASS` covers RSA-PSS inside the VTL1 TA. The supplied ECC
+import/provider checks use `-f0x8000` process isolation in VTL0; their marker
+is `KMPP_VTL0_ECC_PROVIDER_PASS`, not evidence of ECC inside VTL1.
+The software TPM and disk writes are disposable; this demo has no persistent
+VMGS backing. Do not retain generated key IDs across cold boots or treat
+this configuration as hardware-backed attestation.
 
 ## Stop and session behavior
 
@@ -130,13 +154,21 @@ bin/incubator, bin/openvmm, bin/pipette, bin/linux_vbs_probe
 artifacts/bzImage, artifacts/initrd, artifacts/MSVM.fd
 artifacts/mshv_host_boot.efi, artifacts/hypervisor/...
 images/lvbs.raw
-scripts/run-linux.sh, scripts/ready.sh, scripts/setup-account.sh
+scripts/run-linux.sh, scripts/ready.sh, scripts/setup-account.sh, scripts/verify-lvbs.sh
 ```
 
 The host needs x86-64 Linux, nested KVM, read/write access to `/dev/kvm`,
 at least 40 GiB of available RAM, Bash, Python 3, and `flock`.
 The copied artifacts make the assembled demo independent of the development
 worktree and earlier validation directories.
+
+The VMM must include both native MSHV and TPM support. The `--tpm` CLI option
+alone does not link the optional device implementation:
+
+```bash
+cargo build --locked -p openvmm --target x86_64-unknown-linux-musl \
+    --features openvmm/virt_mshv,openvmm/tpm
+```
 
 The private image contains Pipette's VSock service and a fixed Ed25519 SSH
 host key. A oneshot `lvbs-demo-setup.service` invokes `/lvbs-demo-setup.sh`
