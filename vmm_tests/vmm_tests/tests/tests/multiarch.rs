@@ -790,6 +790,11 @@ async fn reboot_multisocket(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyh
 }
 
 /// Configure Guest VSM and reboot the VM to verify it works.
+///
+/// CIM expectations adapt OS.2020
+/// `vm/test/outerloop/vbstest/GuestVBSCrashDump.ps1` ("Guest VBS tests").
+/// Credential Guard and workload assertions are additional coverage; this
+/// does not port the original NMI/crash-dump workflow.
 #[vmm_test(
     unstable(reason = "Hyper-V VBS failures are not currently actionable.", hyperv_openhcl_uefi_x64[vbs](vhd(windows_datacenter_core_2025_x64_prepped))),
     hyperv_openhcl_uefi_x64[snp](vhd(windows_datacenter_core_2025_x64_prepped)),

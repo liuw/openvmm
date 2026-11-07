@@ -1,6 +1,13 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+# OS.2020: vm/test/outerloop/vbstest/GuestVBSCrashDump.ps1, "Guest VBS tests".
+# Adapt its CIM VBS-running/HVCI checks and required-Secure-Boot-off expectation.
+# Disabled baseline, Credential Guard, configured-service assertions and the
+# before/after workload are additional coverage. This does not port credential
+# setup, PSSessions, reboot orchestration, NMI injection or crash-dump checks.
+# Native MSHV acceptance uses cold boots, not the original restart/dump workflow.
+
 param(
     [ValidateSet(0, 1, 2)][int]$ExpectedStatus = 2,
     [bool]$RequireSecureBoot = $true,

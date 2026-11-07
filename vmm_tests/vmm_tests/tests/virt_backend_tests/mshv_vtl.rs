@@ -2,6 +2,10 @@
 // Licensed under the MIT License.
 
 //! Native EXO VTL contracts through the real MSHV backend and kernel.
+//!
+//! OS.2020 references below are to
+//! `onecore/hv/test/core/vsm2/GuestVsmTests.cpp`. They identify adapted
+//! behavior, not execution of its TMK/STMK harness.
 
 use super::fixture::Fixture;
 use super::native;
@@ -74,6 +78,9 @@ fn context(rip: u64, cr3: u64) -> InitialVpContextX64 {
 }
 
 petri::multitest!(vec![
+    // Parent enable ordering follows GuestVsmTests.cpp::EnablePartitionVtl.
+    // VP duplicate/disable/re-enable and deferred-switch bookkeeping are new
+    // native-MSHV coverage, not that case's guest intercept/backchannel flow.
     native_vtl_test("mshv::native_vtl_lifecycle", async |driver, mut hv| {
         let fixture = Fixture::new(driver).await?;
         let (partition, mut binder) = fixture.build(&mut hv, true)?;
@@ -123,6 +130,8 @@ petri::multitest!(vec![
         );
         Ok(())
     }),
+    // New native-MSHV bank/cache regression for queued selection and re-enable;
+    // this is not a port of an OS.2020 register-page test.
     native_vtl_test("mshv::native_vtl_register_state", async |driver, mut hv| {
         let fixture = Fixture::new(driver).await?;
         let (partition, mut binder) = fixture.build(&mut hv, true)?;
@@ -174,6 +183,7 @@ petri::multitest!(vec![
         );
         Ok(())
     }),
+    // New native-MSHV rejected-operation/state-preservation coverage.
     native_vtl_test(
         "mshv::native_vtl_rejected_operations",
         async |driver, mut hv| {
