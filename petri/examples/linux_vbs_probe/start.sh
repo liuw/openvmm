@@ -76,5 +76,5 @@ fi
 "$root/bin/incubator" --profile "$run/profile.toml" \
     --kernel "$root/artifacts/bzImage" --initrd "$root/artifacts/initrd" \
     --share "$root" --guest-pipette /share/bin/pipette \
-    --output-dir "$run/logs" --timeout 12600 --no-pty \
+    --output-dir "$run/logs" --timeout 18000 --no-pty \
     /bin/sh /share/scripts/run-linux.sh "$name" </dev/null 2>&1 | tee "$run/launcher.log"

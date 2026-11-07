@@ -76,8 +76,8 @@ mod linux {
                 .spawn()
                 .context("starting the Linux VBS VM")?;
             let result = async {
-                // Additional nesting on Azure can take more than five minutes to boot.
-                let mut timeout = CancelContext::new().with_timeout(Duration::from_secs(900));
+                // Multiple virtualization layers need a generous, bounded startup window.
+                let mut timeout = CancelContext::new().with_timeout(Duration::from_secs(60 * 60));
                 let connection = match timeout
                     .until_cancelled(futures::future::select(
                         Box::pin(listener.accept()),
@@ -97,7 +97,7 @@ mod linux {
                 agent
                     .write_file("/tmp/lvbs-checks.sh", script.as_slice())
                     .await?;
-                let mut timeout = CancelContext::new().with_timeout(Duration::from_secs(600));
+                let mut timeout = CancelContext::new().with_timeout(Duration::from_secs(20 * 60));
                 let checks = timeout
                     .until_cancelled(
                         agent

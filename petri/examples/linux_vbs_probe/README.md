@@ -25,7 +25,8 @@ Leave that terminal open and wait for `LINUX_VBS_READY`. This marker means
 the guest account and SSH listener are ready; it does not substitute for the
 live VTL1 checks below. Startup is noninteractive and does not read the password.
 Additional virtualization layers on Azure can make boot substantially slower;
-the guest-agent connection has a bounded 15-minute timeout.
+allow up to one hour for the guest agent, followed by up to ten minutes for SSH
+readiness. The outer watchdog allows five hours, including the three-hour hold.
 Normal starts check file availability and small-file hashes, not the large
 image/binaries. Full integrity verification is optional: `./start.sh --verify`.
 
@@ -151,6 +152,17 @@ provisioning. `/etc/systemd/network/00-lvbs-demo.network` enables IPv4 DHCP
 on `eth0`; setup enables `systemd-networkd`. All injected image files are
 read back before publishing the private disk. The downloaded original VHD
 is untouched.
+
+For additional virtualization layers, complete one-time initialization on a
+faster host first. Run `prepare-cache.sh` as root inside a **private writable
+copy**, not a memory overlay, and shut down cleanly before publishing that disk.
+The script completes the normal hardware-database, dynamic-linker and machine-ID
+updates, verifies the required EFI mount and SSH service, and writes
+`/var/lib/lvbs-demo/prepared`. It also reduces console output through GRUB's
+existing `kernelopts` hook; live `dmesg` and journal evidence are retained.
+Check the stopped disk's filesystem and preparation marker before using it as
+the immutable base. This avoids repeating expensive first-boot work on every
+disposable boot; it neither bypasses mount failures nor exercises KMPP.
 
 The generic probe retains its original check-and-power-off behavior without
 `--hold`. With `--hold`, it closes the script-result logs before publishing

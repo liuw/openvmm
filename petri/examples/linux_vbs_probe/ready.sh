@@ -2,7 +2,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 set -euo pipefail
-deadline=$((SECONDS + 120))
+deadline=$((SECONDS + 600))
 while ! systemctl is-active --quiet sshd.service; do
     test "$SECONDS" -lt "$deadline" || {
         systemctl status lvbs-demo-setup.service sshd.service --no-pager
