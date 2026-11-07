@@ -1,6 +1,8 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+param([switch]$ReuseAccount)
+
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 # Skip first-sign-in privacy setup and disable diagnostic data in this Server guest.
@@ -18,20 +20,44 @@ foreach ($setting in @(
 }
 [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-$password = [Console]::In.ReadLine()
-if ([string]::IsNullOrEmpty($password) -or $password.Length -lt 12) {
-    throw 'A demo password of at least 12 characters must be supplied through stdin'
-}
-$securePassword = ConvertTo-SecureString -String $password -AsPlainText -Force
-$password = $null
-[Console]::Error.WriteLine('Creating the disposable RDP account.')
 $username = 'vbsdemo'
-$user = New-LocalUser -Name $username -Password $securePassword `
-    -Description 'Disposable Windows VBS recording account'
-$securePassword.Dispose()
+if ($ReuseAccount) {
+    [Console]::Error.WriteLine('Using the RDP account already present in the base image.')
+} else {
+    $password = [Console]::In.ReadLine()
+    if ([string]::IsNullOrEmpty($password) -or $password.Length -lt 12) {
+        throw 'A demo password of at least 12 characters must be supplied through stdin'
+    }
+    $securePassword = ConvertTo-SecureString -String $password -AsPlainText -Force
+    $password = $null
+    [Console]::Error.WriteLine('Creating the RDP account.')
+    try {
+        New-LocalUser -Name $username -Password $securePassword -PasswordNeverExpires `
+            -Description 'Windows VBS demo account' | Out-Null
+    } finally {
+        $securePassword.Dispose()
+    }
+    # Supplying a password to New-LocalUser does not always set this account flag.
+    & net.exe user $username /passwordreq:yes | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Setting the password-required account flag failed: $LASTEXITCODE"
+    }
+}
+$user = Get-LocalUser -Name $username
+if (-not $user.Enabled -or -not $user.PasswordRequired -or
+    $null -ne $user.PasswordExpires -or $null -eq $user.PasswordLastSet) {
+    throw "Invalid demo account: enabled=$($user.Enabled), passwordRequired=$($user.PasswordRequired), expires=$($user.PasswordExpires), lastSet=$($user.PasswordLastSet)"
+}
 foreach ($sid in 'S-1-5-32-544', 'S-1-5-32-555') {
     $group = Get-LocalGroup -SID $sid
-    Add-LocalGroupMember -Group $group -Member $user
+    if ($ReuseAccount) {
+        $members = @(Get-LocalGroupMember -Group $group | ForEach-Object { $_.SID.Value })
+        if ($user.SID.Value -notin $members) {
+            throw "The prepared demo account is not a member of $($group.Name)"
+        }
+    } else {
+        Add-LocalGroupMember -Group $group -Member $user
+    }
 }
 Set-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' `
     -Name fDenyTSConnections -Value 0
@@ -39,6 +65,11 @@ Set-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal S
     -Name UserAuthentication -Value 1
 Enable-NetFirewallRule -Name 'RemoteDesktop-UserMode-In-TCP'
 Start-Service -Name TermService
+foreach ($file in 'C:\VbsDemo\rdp-session.json', 'C:\VbsDemo\rdp-session-error.txt') {
+    if (Test-Path -LiteralPath $file) {
+        Remove-Item -LiteralPath $file
+    }
+}
 [Console]::Error.WriteLine('Installing the interactive VBS proof task.')
 $account = "$env:COMPUTERNAME\$username"
 $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
@@ -46,7 +77,7 @@ $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $account
 $principal = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive -RunLevel Highest
 Register-ScheduledTask -TaskName 'VBS Demo Proof' -Action $action -Trigger $trigger `
-    -Principal $principal -Description 'Show live VBS evidence after RDP logon' | Out-Null
+    -Principal $principal -Description 'Show live VBS evidence after RDP logon' -Force | Out-Null
 $shortcut = "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -NoExit -File C:\VbsDemo\Show-VBS.ps1`r`n"
 if (-not (Test-Path -LiteralPath 'C:\Users\Public\Desktop')) {
     New-Item -ItemType Directory -Path 'C:\Users\Public\Desktop' | Out-Null
@@ -63,6 +94,9 @@ if ($listener.Count -eq 0) { throw 'Windows RDP did not start listening on TCP 3
 $vbs = & C:\VbsDemo\verify_windows_vbs.ps1 -RunStress $false | ConvertFrom-Json
 [ordered]@{
     Account = $account
+    AccountSid = $user.SID.Value
+    PasswordLastSetUtc = $user.PasswordLastSet.ToUniversalTime().ToString('o')
+    ReusedAccount = [bool]$ReuseAccount
     InstallationType = Get-ItemPropertyValue -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name InstallationType
     RdpPort = 3389
     NetworkLevelAuthentication = $true

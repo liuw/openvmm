@@ -3,9 +3,10 @@
 
 //! Hold a Windows recording session open after provisioning it through Pipette.
 //!
-//! Usage: windows_vbs_demo OUTPUT_DIR SCRIPT_DIR OPENVMM [OPENVMM_ARGS...]
-//! Read the demo account password from stdin, never from arguments or the
-//! environment. SCRIPT_DIR supplies configure-rdp.ps1, Show-VBS.ps1, and
+//! Usage: windows_vbs_demo [--reuse-rdp-account] OUTPUT_DIR SCRIPT_DIR OPENVMM [OPENVMM_ARGS...]
+//! Reuse an account baked into the image without reading stdin, or provision a
+//! new account using a password from stdin, never arguments or the environment.
+//! SCRIPT_DIR supplies configure-rdp.ps1, Show-VBS.ps1, and
 //! verify_windows_vbs.ps1. Creating OUTPUT_DIR/stop.request requests power-off.
 //! The recording session is limited to three hours after readiness.
 
@@ -24,7 +25,6 @@ mod linux {
     use pipette_client::process::Stdio as GuestStdio;
     use std::fs::File;
     use std::io::BufRead;
-    use std::io::Read;
     use std::os::unix::net::UnixListener;
     use std::path::Path;
     use std::path::PathBuf;
@@ -69,21 +69,12 @@ mod linux {
         Ok(())
     }
 
-    pub fn run() -> anyhow::Result<()> {
-        tracing_subscriber::fmt()
-            .with_writer(std::io::stderr)
-            .with_max_level(tracing::Level::INFO)
-            .init();
-        let mut args = std::env::args().skip(1);
-        let output_dir = PathBuf::from(args.next().context("expected new output directory")?);
-        let script_dir = PathBuf::from(args.next().context("expected script directory")?);
-        let executable = args.next().context("expected OpenVMM executable")?;
-        let vmm_args: Vec<_> = args.collect();
+    fn read_password(reuse_account: bool, input: impl BufRead) -> anyhow::Result<Vec<u8>> {
+        if reuse_account {
+            return Ok(Vec::new());
+        }
         let mut password = Vec::new();
-        std::io::stdin()
-            .lock()
-            .take(1025)
-            .read_until(b'\n', &mut password)?;
+        input.take(1025).read_until(b'\n', &mut password)?;
         anyhow::ensure!(
             password.ends_with(b"\n") && (13..=1024).contains(&password.len()),
             "expected one newline-terminated password, between 12 and 1023 bytes"
@@ -92,6 +83,21 @@ mod linux {
             !password.contains(&0) && !password.contains(&b'\r'),
             "password must not contain NUL or carriage return"
         );
+        Ok(password)
+    }
+
+    pub fn run() -> anyhow::Result<()> {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_max_level(tracing::Level::INFO)
+            .init();
+        let mut args = std::env::args().skip(1).peekable();
+        let reuse_account = args.next_if(|arg| arg == "--reuse-rdp-account").is_some();
+        let output_dir = PathBuf::from(args.next().context("expected new output directory")?);
+        let script_dir = PathBuf::from(args.next().context("expected script directory")?);
+        let executable = args.next().context("expected OpenVMM executable")?;
+        let vmm_args: Vec<_> = args.collect();
+        let mut password = read_password(reuse_account, std::io::stdin().lock())?;
         std::fs::create_dir(&output_dir)?;
         let sockets = tempfile::tempdir()?;
         let socket_base = sockets.path().join("vsock");
@@ -149,7 +155,7 @@ mod linux {
                                 "-NoProfile",
                                 "-NonInteractive",
                                 "-Command",
-                                "$ErrorActionPreference='Stop'; New-Item -ItemType Directory -Path C:\\VbsDemo | Out-Null",
+                                "$ErrorActionPreference='Stop'; if (-not (Test-Path -LiteralPath C:\\VbsDemo)) { New-Item -ItemType Directory -Path C:\\VbsDemo | Out-Null }",
                             ])
                             .output()
                             .await?;
@@ -165,16 +171,20 @@ mod linux {
                                 .write_file(format!("C:\\VbsDemo\\{name}"), contents.as_slice())
                                 .await?;
                         }
+                        let mut script_args = vec![
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-ExecutionPolicy",
+                            "Bypass",
+                            "-File",
+                            "C:\\VbsDemo\\configure-rdp.ps1",
+                        ];
+                        if reuse_account {
+                            script_args.push("-ReuseAccount");
+                        }
                         let mut process = agent
                             .command("powershell.exe")
-                            .args([
-                                "-NoProfile",
-                                "-NonInteractive",
-                                "-ExecutionPolicy",
-                                "Bypass",
-                                "-File",
-                                "C:\\VbsDemo\\configure-rdp.ps1",
-                            ])
+                            .args(script_args)
                             .stdin(GuestStdio::piped())
                             .stdout(GuestStdio::piped())
                             .stderr(GuestStdio::inherit())
@@ -271,6 +281,30 @@ mod linux {
                 (Ok(()), cleanup) => cleanup,
             }
         })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::read_password;
+        use std::io::Cursor;
+        use test_with_tracing::test;
+
+        #[test]
+        fn prepared_account_does_not_consume_stdin() {
+            let mut input = Cursor::new(b"unused input\n");
+            assert!(read_password(true, &mut input).unwrap().is_empty());
+            assert_eq!(input.position(), 0);
+        }
+
+        #[test]
+        fn new_account_still_requires_a_password() {
+            assert!(read_password(false, std::io::empty()).is_err());
+            let password = b"Demo-test-pass!\n";
+            assert_eq!(
+                read_password(false, Cursor::new(password)).unwrap(),
+                password
+            );
+        }
     }
 }
 

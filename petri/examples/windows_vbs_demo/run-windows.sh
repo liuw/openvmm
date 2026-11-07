@@ -16,7 +16,7 @@ case "$name" in
     run-*) ;;
     *) printf 'Invalid run name\n' >&2; exit 1 ;;
 esac
-exec /share/bin/windows_vbs_demo "/share/runtime/$name/windows" /share/scripts \
+exec /share/bin/windows_vbs_demo --reuse-rdp-account "/share/runtime/$name/windows" /share/scripts \
     /share/bin/openvmm \
     --hypervisor mshv:vtl_mask=3 --hv --memory 8G --processors 4 \
     --uefi firmware=/share/artifacts/MSVM.fd \
