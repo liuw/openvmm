@@ -3,6 +3,19 @@
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+# Skip first-sign-in privacy setup and disable diagnostic data in this Server guest.
+foreach ($setting in @(
+    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE'
+       Name = 'DisablePrivacyExperience'; Value = 1 },
+    @{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection'
+       Name = 'AllowTelemetry'; Value = 0 }
+)) {
+    if (-not (Test-Path -LiteralPath $setting.Path)) {
+        New-Item -Path $setting.Path | Out-Null
+    }
+    New-ItemProperty -LiteralPath $setting.Path -Name $setting.Name `
+        -PropertyType DWord -Value $setting.Value -Force | Out-Null
+}
 [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $password = [Console]::In.ReadLine()
