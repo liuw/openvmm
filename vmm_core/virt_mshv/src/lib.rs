@@ -436,6 +436,29 @@ impl MshvVpInner {
     }
 }
 
+async fn wait_for_vtl_run(
+    quiescing: &AtomicBool,
+    needs_yield: &NeedsYield,
+    waker_slot: &RwLock<Option<Waker>>,
+    last_waker: &mut Option<Waker>,
+) {
+    poll_fn(|cx| {
+        if !last_waker.as_ref().is_some_and(|w| cx.waker().will_wake(w)) {
+            *last_waker = Some(cx.waker().clone());
+            *waker_slot.write() = last_waker.clone();
+        }
+        if quiescing.load(Ordering::Acquire) {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    })
+    .await;
+    // The resume waker also arms NeedsYield. Consume it after the gate so
+    // the next device wake still sends a signal to interrupt MSHV_RUN_VP.
+    needs_yield.maybe_yield().await;
+}
+
 struct MshvVpInnerCleaner<'a> {
     vpinner: &'a MshvVpInner,
 }
@@ -893,22 +916,15 @@ impl virt::Processor for MshvProcessor<'_> {
         let mut last_waker: Option<Waker> = None;
 
         loop {
-            vpinner.needs_yield.maybe_yield().await;
             stop.check()?;
-
-            // Ensure the waker is set so device threads can wake us.
-            poll_fn(|cx| {
-                if !last_waker.as_ref().is_some_and(|w| cx.waker().will_wake(w)) {
-                    last_waker = Some(cx.waker().clone());
-                    *vpinner.waker.write() = last_waker.clone();
-                }
-                if self.partition.vtl_quiescing.load(Ordering::Acquire) {
-                    std::task::Poll::Pending
-                } else {
-                    std::task::Poll::Ready(())
-                }
-            })
+            wait_for_vtl_run(
+                &self.partition.vtl_quiescing,
+                &vpinner.needs_yield,
+                &vpinner.waker,
+                &mut last_waker,
+            )
             .await;
+            stop.check()?;
 
             #[cfg(guest_arch = "x86_64")]
             if self
@@ -1652,5 +1668,55 @@ impl GuestEventPort for MshvGuestEventPort {
     fn set_target_vp(&mut self, vp: u32) -> Result<(), vmcore::synic::HypervisorError> {
         self.params.lock().vp = VpIndex::new(vp);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wait_for_vtl_run;
+    use parking_lot::RwLock;
+    use std::future::Future;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::task::Context;
+    use std::task::Wake;
+    use std::task::Waker;
+    use test_with_tracing::test;
+    use virt::NeedsYield;
+
+    struct YieldWaker(NeedsYield);
+
+    impl Wake for YieldWaker {
+        fn wake(self: Arc<Self>) {
+            // VpWaker arms NeedsYield whenever the run task is woken.
+            self.0.request_yield();
+        }
+    }
+
+    // New native-MSHV wakeup regression, not an OS.2020 test port.
+    #[test]
+    fn quiesce_resume_rearms_device_wake() {
+        let wake = Arc::new(YieldWaker(NeedsYield::new()));
+        let waker = Waker::from(wake.clone());
+        let mut cx = Context::from_waker(&waker);
+        let quiescing = AtomicBool::new(true);
+        let registered_waker = RwLock::new(None);
+        let mut last_waker = None;
+        let mut ready = std::pin::pin!(wait_for_vtl_run(
+            &quiescing,
+            &wake.0,
+            &registered_waker,
+            &mut last_waker,
+        ));
+        assert!(ready.as_mut().poll(&mut cx).is_pending());
+        quiescing.store(false, Ordering::Release);
+        registered_waker.read().as_ref().unwrap().wake_by_ref();
+        assert!(ready.as_mut().poll(&mut cx).is_pending());
+        assert!(ready.as_mut().poll(&mut cx).is_ready());
+        assert!(
+            wake.0.request_yield(),
+            "the next device wake must send a cancel signal"
+        );
     }
 }
