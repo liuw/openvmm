@@ -70,9 +70,11 @@ PROFILE
 printf 'LVBS: 4 CPUs, 8 GiB. Waiting for LINUX_VBS_READY; SSH is host-loopback port 22220.\n'
 printf 'Login: lvbsdemo. Password is in the private adjacent .password file; startup never reads it.\n'
 printf 'Session writes are discarded. Maximum session: three hours after readiness.\n'
-printf 'Do not run KMPP crypto on this host: the image requires unavailable SHA-NI instructions.\n'
+if ! grep -qw sha_ni /proc/cpuinfo; then
+    printf 'Do not run KMPP crypto on this host: the image requires unavailable SHA-NI instructions.\n'
+fi
 "$root/bin/incubator" --profile "$run/profile.toml" \
     --kernel "$root/artifacts/bzImage" --initrd "$root/artifacts/initrd" \
     --share "$root" --guest-pipette /share/bin/pipette \
-    --output-dir "$run/logs" --timeout 11700 --no-pty \
+    --output-dir "$run/logs" --timeout 12600 --no-pty \
     /bin/sh /share/scripts/run-linux.sh "$name" </dev/null 2>&1 | tee "$run/launcher.log"

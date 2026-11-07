@@ -6,9 +6,9 @@ Secure Boot is deliberately off. The gallery image is
 `lvbs-ss-prod/2610.08.184843657`, with kernel `6.6.157.1-lvbs-1.azl3`.
 
 **This is a manual login / VTL1-initialization demo, not a KMPP acceptance test
-or an attestation demonstration.** On the current test host, KMPP crypto with
-this image executes an unsupported SHA-NI instruction in LiteBox and can panic
-the guest. Do not run `kmpptest` or open a KMPP TA session. Loading the OP-TEE
+or an attestation demonstration.** On a host without SHA-NI, KMPP crypto with
+this image executes an unsupported instruction in LiteBox and can panic the
+guest. On such hosts, do not run `kmpptest` or open a KMPP TA session. Loading the OP-TEE
 driver and inspecting the TEE device nodes are the validated sanity checks.
 The guest's `No TPM chip found` message is expected in this setup.
 
@@ -24,6 +24,8 @@ cd /home/wei/mshv-lvbs-demo-20261107
 Leave that terminal open and wait for `LINUX_VBS_READY`. This marker means
 the guest account and SSH listener are ready; it does not substitute for the
 live VTL1 checks below. Startup is noninteractive and does not read the password.
+Additional virtualization layers on Azure can make boot substantially slower;
+the guest-agent connection has a bounded 15-minute timeout.
 Normal starts check file availability and small-file hashes, not the large
 image/binaries. Full integrity verification is optional: `./start.sh --verify`.
 

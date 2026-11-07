@@ -76,7 +76,8 @@ mod linux {
                 .spawn()
                 .context("starting the Linux VBS VM")?;
             let result = async {
-                let mut timeout = CancelContext::new().with_timeout(Duration::from_secs(300));
+                // Additional nesting on Azure can take more than five minutes to boot.
+                let mut timeout = CancelContext::new().with_timeout(Duration::from_secs(900));
                 let connection = match timeout
                     .until_cancelled(futures::future::select(
                         Box::pin(listener.accept()),
