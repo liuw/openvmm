@@ -223,7 +223,21 @@ mod linux {
                                          if (Test-Path C:\\VbsDemo\\rdp-session.json) { \
                                              $rdp = Get-Content -Raw C:\\VbsDemo\\rdp-session.json | ConvertFrom-Json \
                                          }; \
-                                         [ordered]@{ Vbs=$vbs; RdpSession=$rdp; Sessions=(& query.exe session | Out-String) } \
+                                         $proofError = $null; \
+                                         if (Test-Path C:\\VbsDemo\\rdp-session-error.txt) { \
+                                             $proofError = Get-Content -Raw C:\\VbsDemo\\rdp-session-error.txt \
+                                         }; \
+                                         $task = Get-ScheduledTask -TaskName 'VBS Demo Proof'; \
+                                         $info = $task | Get-ScheduledTaskInfo; \
+                                         [ordered]@{ \
+                                             Vbs=$vbs; RdpSession=$rdp; RdpProofError=$proofError; \
+                                             RdpTask=[ordered]@{ \
+                                                 State=[string]$task.State; \
+                                                 LastRunTimeUtc=$info.LastRunTime.ToUniversalTime().ToString('o'); \
+                                                 LastTaskResult=$info.LastTaskResult \
+                                             }; \
+                                             Sessions=(& query.exe session | Out-String) \
+                                         } \
                                          | ConvertTo-Json -Depth 12",
                                     ])
                                     .output(),

@@ -2,6 +2,10 @@
 # Licensed under the MIT License.
 
 $ErrorActionPreference = 'Stop'
+trap {
+    $_ | Out-String | Set-Content -LiteralPath 'C:\VbsDemo\rdp-session-error.txt' -Encoding UTF8
+    throw $_
+}
 $Host.UI.RawUI.WindowTitle = 'Windows VBS - native MSHV guest VTLs'
 Clear-Host
 $null = & C:\VbsDemo\verify_windows_vbs.ps1 -RunStress $false
