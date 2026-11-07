@@ -54,6 +54,10 @@ function Assert-VbsState($State) {
         }
     }
     if ($ExpectedStatus -eq 1) {
+        # Persist this policy before the cold boot, not only in a changed IMC.
+        # OS.2020 minkernel/boot/environ/app/osloader/vsmpolicy.c:1674-1684
+        # reads the stored SYSTEM hive; minkernel/ntos/config/cmsysini.c:1459-1469
+        # applies IMC later, after the loader has decided whether to start VBS.
         $policy = Get-ItemPropertyValue -Path HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard `
             -Name RequirePlatformSecurityFeatures
         if ($State.SecureBootEnabled -or ($policy -band 1) -eq 0) {
