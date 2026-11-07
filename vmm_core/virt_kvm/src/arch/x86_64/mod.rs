@@ -507,7 +507,7 @@ impl ProtoPartition for KvmProtoPartition<'_> {
         // but the SPEC_CTRL MSR is not accessible. Check the KVM-reported
         // CPUID (before user overrides) since that determines what KVM
         // will allow.
-        let psfd_fixup = strip_psfd_leaf(&self.cpuid);
+        let psfd_fixup = strip_psfd_leaves(&self.cpuid);
 
         let mut cpuid = self.cpuid.into_leaves();
         cpuid.extend(config.cpuid);
@@ -709,13 +709,13 @@ impl ProtoPartition for KvmProtoPartition<'_> {
 
 /// KVM's `guest_has_spec_ctrl_msr()` decides whether a guest may access
 /// the SPEC_CTRL MSR by checking for IBRS, STIBP, and SSBD in CPUID.
-/// However, KVM also passes through AMD PSFD without including it in that
+/// However, KVM also passes through Intel/AMD PSFD without including it in that
 /// check. PSFD is architecturally controlled via the SPEC_CTRL MSR, so a
 /// guest that sees PSFD and infers SPEC_CTRL MSR support (as Hyper-V
 /// does) will #GP when writing the MSR.
 ///
-/// Returns a leaf that strips PSFD when it should not be advertised.
-fn strip_psfd_leaf(cpuid: &CpuidLeafSet) -> Option<CpuidLeaf> {
+/// Returns leaves that strip PSFD when it should not be advertised.
+fn strip_psfd_leaves(cpuid: &CpuidLeafSet) -> Vec<CpuidLeaf> {
     use x86defs::cpuid::ExtendedAddressSpaceSizesEbx;
     use x86defs::cpuid::ExtendedFeatureSubleaf0Edx;
 
@@ -727,19 +727,33 @@ fn strip_psfd_leaf(cpuid: &CpuidLeafSet) -> Option<CpuidLeaf> {
 
     // Mirror KVM's guest_has_spec_ctrl_msr() check.
     let has_spec_ctrl_msr = edx.ibrs() || ebx.ibrs() || ebx.stibp() || ebx.ssbd();
-    if !has_spec_ctrl_msr && ebx.psfd() {
+    let mut fixups = Vec::new();
+    if has_spec_ctrl_msr {
+        return fixups;
+    }
+
+    if ebx.psfd() {
         let psfd_mask = ExtendedAddressSpaceSizesEbx::new().with_psfd(true);
-        Some(
+        fixups.push(
             CpuidLeaf::new(CpuidFunction::ExtendedAddressSpaceSizes.0, [0, 0, 0, 0]).masked([
                 0,
                 u32::from(psfd_mask),
                 0,
                 0,
             ]),
-        )
-    } else {
-        None
+        );
     }
+
+    // Intel enumerates PSFD in CPUID.(EAX=7, ECX=2):EDX[0].
+    const INTEL_PSFD: u32 = 1;
+    if cpuid.result(CpuidFunction::ExtendedFeatures.0, 2, &[0; 4])[3] & INTEL_PSFD != 0 {
+        fixups.push(
+            CpuidLeaf::new(CpuidFunction::ExtendedFeatures.0, [0; 4])
+                .indexed(2)
+                .masked([0, 0, 0, INTEL_PSFD]),
+        );
+    }
+    fixups
 }
 
 const VMBUS_BASE_GSI: u32 = virt::irqcon::IRQ_LINES as u32;
@@ -2068,10 +2082,90 @@ impl SignalMsi for KvmPartitionInner {
 #[cfg(test)]
 mod tests {
     use super::kvm_recommends_hyperv_apic_msrs;
+    use super::strip_psfd_leaves;
     use hvdef::HV_CPUID_FUNCTION_MS_HV_ENLIGHTENMENT_INFORMATION;
     use hvdef::HV_CPUID_FUNCTION_MS_HV_FEATURES;
     use hvdef::HvEnlightenmentInformation;
     use test_with_tracing::test;
+    use virt::CpuidLeaf;
+    use virt::CpuidLeafSet;
+    use x86defs::cpuid::CpuidFunction;
+    use x86defs::cpuid::ExtendedAddressSpaceSizesEbx;
+    use x86defs::cpuid::ExtendedFeatureSubleaf0Edx;
+
+    #[test]
+    fn psfd_is_masked_without_spec_ctrl_msr() {
+        // Azure E8s_v6 exposes Intel PSFD without any KVM SPEC_CTRL admission bit.
+        // Also cover the existing AMD encoding and preserve unrelated CPUID bits.
+        for (intel_psfd, amd_psfd) in [(true, false), (true, true), (false, true), (false, false)] {
+            let amd = u32::from(ExtendedAddressSpaceSizesEbx::from(1u32 << 9).with_psfd(amd_psfd));
+            let cpuid = CpuidLeafSet::new(vec![
+                CpuidLeaf::new(CpuidFunction::ExtendedFeatures.0, [2, 0, 0, 0x23c14010]).indexed(0),
+                CpuidLeaf::new(
+                    CpuidFunction::ExtendedFeatures.0,
+                    [0x12, 0x34, 0x56, 0x20 | u32::from(intel_psfd)],
+                )
+                .indexed(2),
+                CpuidLeaf::new(
+                    CpuidFunction::ExtendedAddressSpaceSizes.0,
+                    [0x00303930, amd, 0, 0],
+                ),
+            ]);
+            let fixup = strip_psfd_leaves(&cpuid);
+            let mut leaves = cpuid.into_leaves();
+            leaves.extend(fixup);
+            let cpuid = CpuidLeafSet::new(leaves);
+            assert_eq!(
+                cpuid.result(CpuidFunction::ExtendedFeatures.0, 2, &[0; 4]),
+                [0x12, 0x34, 0x56, 0x20],
+            );
+            assert_eq!(
+                cpuid.result(CpuidFunction::ExtendedFeatures.0, 0, &[0; 4]),
+                [2, 0, 0, 0x23c14010],
+            );
+            assert_eq!(
+                cpuid.result(CpuidFunction::ExtendedAddressSpaceSizes.0, 0, &[0; 4]),
+                [0x00303930, 1 << 9, 0, 0],
+            );
+        }
+    }
+
+    #[test]
+    fn psfd_is_preserved_with_spec_ctrl_msr() {
+        for (intel, amd) in [
+            (
+                u32::from(ExtendedFeatureSubleaf0Edx::new().with_ibrs(true)),
+                0,
+            ),
+            (
+                0,
+                u32::from(ExtendedAddressSpaceSizesEbx::new().with_ibrs(true)),
+            ),
+            (
+                0,
+                u32::from(ExtendedAddressSpaceSizesEbx::new().with_stibp(true)),
+            ),
+            (
+                0,
+                u32::from(ExtendedAddressSpaceSizesEbx::new().with_ssbd(true)),
+            ),
+        ] {
+            let cpuid = CpuidLeafSet::new(vec![
+                CpuidLeaf::new(CpuidFunction::ExtendedFeatures.0, [2, 0, 0, intel]).indexed(0),
+                CpuidLeaf::new(CpuidFunction::ExtendedFeatures.0, [0, 0, 0, 1]).indexed(2),
+                CpuidLeaf::new(
+                    CpuidFunction::ExtendedAddressSpaceSizes.0,
+                    [
+                        0,
+                        u32::from(ExtendedAddressSpaceSizesEbx::from(amd).with_psfd(true)),
+                        0,
+                        0,
+                    ],
+                ),
+            ]);
+            assert!(strip_psfd_leaves(&cpuid).is_empty());
+        }
+    }
 
     #[test]
     fn only_recommends_apic_msrs_when_kvm_does() {
