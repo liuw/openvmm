@@ -66,6 +66,9 @@ struct Args {
     /// Timeout in seconds: boot for Linux direct, boot and command for mshv.
     #[clap(long, env = "INCUBATOR_TIMEOUT", default_value_t = 300)]
     timeout: u64,
+    /// Do not time out the guest command. Boot and cleanup remain bounded.
+    #[clap(long, env = "INCUBATOR_NO_COMMAND_TIMEOUT")]
+    no_command_timeout: bool,
     /// Command to run in the guest: the program followed by its arguments.
     ///
     /// May be preceded by `--`, but it is not required, so that cargo-nextest
@@ -141,6 +144,7 @@ fn main() -> anyhow::Result<()> {
         guest_env,
         guest_current_dir: args.guest_current_dir,
         timeout: std::time::Duration::from_secs(args.timeout),
+        no_command_timeout: args.no_command_timeout,
         qemu_binary_override: args.qemu_binary,
         // Only drive an interactive PTY when stdin is a real terminal and the
         // caller hasn't opted out (cargo-nextest sets --no-pty).

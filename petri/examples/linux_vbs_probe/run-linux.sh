@@ -4,13 +4,18 @@
 set -eu
 test -f /incubator-init.sh
 test -c /dev/mshv
-test "$#" = 1
+test "$#" -ge 1 && test "$#" -le 2
+hold=${2:-"--hold"}
+case "$hold" in
+    --hold|--hold-forever) ;;
+    *) printf 'Invalid hold mode\n' >&2; exit 1 ;;
+esac
 case "$1" in
     *..*|*/*|'') printf 'Invalid run name\n' >&2; exit 1 ;;
     run-*) ;;
     *) printf 'Invalid run name\n' >&2; exit 1 ;;
 esac
-exec /share/bin/linux_vbs_probe --hold "/share/runtime/$1/linux" /share/scripts/ready.sh \
+exec /share/bin/linux_vbs_probe "$hold" "/share/runtime/$1/linux" /share/scripts/ready.sh \
     /share/bin/openvmm --hypervisor mshv:vtl_mask=3 --hv --tpm --processors 4 --memory 8G \
     --uefi firmware=/share/artifacts/MSVM.fd \
     --vmbus-scsi id=os --disk memdiff:file:/share/images/lvbs.raw,on=os,lun=0 \

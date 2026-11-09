@@ -4,11 +4,15 @@
 set -euo pipefail
 umask 077
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-case "$*" in
-    '') verify=false ;;
-    --verify) verify=true ;;
-    *) printf 'Usage: %s [--verify]\n' "$0" >&2; exit 2 ;;
-esac
+verify=false
+no_auto_shutdown=false
+for arg in "$@"; do
+    case "$arg" in
+        --verify) verify=true ;;
+        --no-auto-shutdown) no_auto_shutdown=true ;;
+        *) printf 'Usage: %s [--verify] [--no-auto-shutdown]\n' "$0" >&2; exit 2 ;;
+    esac
+done
 cd "$root"
 test -r /dev/kvm && test -w /dev/kvm
 test "$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)" -ge 41943040 || {
@@ -69,12 +73,20 @@ hypervisor-cmdline = 'MSHV_ROOT=\\Windows MSHV_ENABLE=TRUE MSHV_SCHEDULER_TYPE=R
 PROFILE
 printf 'LVBS: 4 CPUs, 8 GiB. Waiting for LINUX_VBS_READY; SSH is host-loopback port 22220.\n'
 printf 'Login: lvbsdemo. Password is in the private adjacent .password file; startup never reads it.\n'
-printf 'Session writes are discarded. Maximum session: three hours after readiness.\n'
+timeout_args=(--timeout 18000)
+hold=--hold
+if "$no_auto_shutdown"; then
+    timeout_args+=(--no-command-timeout)
+    hold=--hold-forever
+    printf 'Session writes are discarded. No automatic shutdown; stop explicitly with stop.sh.\n'
+else
+    printf 'Session writes are discarded. Maximum session: three hours after readiness.\n'
+fi
 if ! grep -qw sha_ni /proc/cpuinfo; then
     printf 'Do not run KMPP crypto on this host: the image requires unavailable SHA-NI instructions.\n'
 fi
 "$root/bin/incubator" --profile "$run/profile.toml" \
     --kernel "$root/artifacts/bzImage" --initrd "$root/artifacts/initrd" \
     --share "$root" --guest-pipette /share/bin/pipette \
-    --output-dir "$run/logs" --timeout 18000 --no-pty \
-    /bin/sh /share/scripts/run-linux.sh "$name" </dev/null 2>&1 | tee "$run/launcher.log"
+    --output-dir "$run/logs" "${timeout_args[@]}" --no-pty \
+    /bin/sh /share/scripts/run-linux.sh "$name" "$hold" </dev/null 2>&1 | tee "$run/launcher.log"

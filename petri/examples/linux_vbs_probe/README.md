@@ -33,6 +33,13 @@ readiness. The outer watchdog allows five hours, including the three-hour hold.
 Normal starts check file availability and small-file hashes, not the large
 image/binaries. Full integrity verification is optional: `./start.sh --verify`.
 
+To leave the guest running until explicitly stopped, use
+`./start.sh --no-auto-shutdown` (combinable with `--verify`). This disables the
+three-hour guest hold deadline and the outer command deadline, but preserves
+bounded startup and cleanup. Also disable any host-level systemd runtime limit
+and Azure auto-shutdown schedule; the script does not change host/cloud policy.
+The host continues consuming resources until you stop it.
+
 In another terminal on the same host:
 
 ```bash
@@ -134,7 +141,8 @@ To cancel before readiness, use Ctrl-C in the start terminal.
 Guest disk writes use a memory overlay and are discarded on shutdown.
 This includes guest password changes, installed packages, and saved files.
 The fixed prepared login remains available at every fresh start.
-Sessions automatically power off three hours after readiness.
+By default, sessions power off three hours after readiness.
+With `--no-auto-shutdown`, use `./stop.sh` or guest `sudo poweroff` instead.
 The separate Windows demo is unchanged and uses a different port.
 
 Each start creates a fresh `runtime/run-*` directory; `runtime/current`
@@ -199,5 +207,6 @@ disposable boot; it neither bypasses mount failures nor exercises KMPP.
 The generic probe retains its original check-and-power-off behavior without
 `--hold`. With `--hold`, it closes the script-result logs before publishing
 `OUTPUT_DIR/ready`, then waits for `OUTPUT_DIR/stop.request`, guest power-off,
-or the three-hour limit. Closing the reports before creating the marker avoids
+or the three-hour limit. `--hold-forever` omits only that session limit.
+Closing the reports before creating the marker avoids
 rename operations unsupported by the shared 9p filesystem.

@@ -215,7 +215,10 @@ and `petri.jsonl`. Guest stdout/stderr remain separate from runner diagnostics.
 Use `--guest-env` or `INCUBATOR_ENV` for guest environment overrides.
 
 `--timeout` / `INCUBATOR_TIMEOUT` bounds boot for Linux-direct and boot plus
-command execution for mshv. Graceful shutdown and teardown each have a
+command execution for mshv. For a manually stopped session, pass
+`--no-command-timeout` / `INCUBATOR_NO_COMMAND_TIMEOUT` to leave the command
+unbounded without disabling the boot timeout or failure/signal handling.
+Graceful shutdown and teardown each have a
 ten-second deadline. OpenVMM cleanup is best-effort: startup cancellation or
 an unresponsive VMM can leave a host process requiring manual termination.
 Guest exit codes propagate; unexpected VM exit/reset and timeouts fail.

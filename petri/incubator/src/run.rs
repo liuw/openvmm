@@ -44,6 +44,8 @@ pub struct IncubatorConfig {
     pub guest_current_dir: Option<String>,
     /// Boot timeout for Linux direct; boot and command timeout for mshv.
     pub timeout: Duration,
+    /// Leave the guest command unbounded, including for mshv boot.
+    pub no_command_timeout: bool,
     /// Override the QEMU executable.
     pub qemu_binary_override: Option<PathBuf>,
     /// Allocate a guest PTY and forward terminal control characters.
@@ -103,7 +105,8 @@ pub fn run_in_incubator(config: IncubatorConfig) -> anyhow::Result<IncubatorOutp
             },
         },
     };
-    let bound_command = matches!(config.profile.boot, IncubatorBoot::Mshv(_));
+    let bound_command =
+        matches!(config.profile.boot, IncubatorBoot::Mshv(_)) && !config.no_command_timeout;
     let code = pal_async::DefaultPool::run_with(async |driver| match &config.profile.incubator {
         IncubatorBackend::Openvmm(profile) => {
             let ports = profile
